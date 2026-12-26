@@ -82,6 +82,7 @@ pub struct CineVaultApp {
     drive_tokens: Option<GoogleDriveTokens>,
     pending_pkce: Option<PkceSession>,
     is_syncing: bool,
+    last_drive_sync_error: Option<String>,
     pending_sync_deadline: Option<Instant>,
 
     // GitHub Release Auto-Updater
@@ -167,6 +168,7 @@ impl CineVaultApp {
             drive_tokens,
             pending_pkce: None,
             is_syncing: false,
+            last_drive_sync_error: None,
             pending_sync_deadline: None,
             latest_update_release: None,
             update_modal: None,
@@ -828,9 +830,11 @@ impl CineVaultApp {
                 }
                 AppEvent::DriveSyncStarted => {
                     self.is_syncing = true;
+                    self.last_drive_sync_error = None;
                 }
                 AppEvent::DriveSyncCompleted { summary, synced_at } => {
                     self.is_syncing = false;
+                    self.last_drive_sync_error = None;
                     self.drive_tokens =
                         GoogleDriveTokens::load(&self.paths.google_drive_tokens_path);
                     self.reload_library_cache();
@@ -844,6 +848,7 @@ impl CineVaultApp {
                 }
                 AppEvent::DriveSyncFailed { error } => {
                     self.is_syncing = false;
+                    self.last_drive_sync_error = Some(error.clone());
                     self.show_toast(format!("Drive sync error: {error}"), true);
                 }
                 AppEvent::ImdbDatasetRefreshed { row_count } => {
@@ -1994,6 +1999,7 @@ impl eframe::App for CineVaultApp {
                                     &mut self.settings,
                                     self.drive_tokens.as_ref(),
                                     self.is_syncing,
+                                    self.last_drive_sync_error.as_deref(),
                                     self.imdb_ratings_count,
                                 ) {
                                     match act {
@@ -2021,6 +2027,7 @@ impl eframe::App for CineVaultApp {
                                                 &self.paths.google_drive_tokens_path,
                                             );
                                             self.drive_tokens = None;
+                                            self.last_drive_sync_error = None;
                                             self.pending_sync_deadline = None;
                                             self.show_toast("Google Drive disconnected", false);
                                         }
@@ -2261,6 +2268,7 @@ mod tests {
                 &mut app.settings,
                 app.drive_tokens.as_ref(),
                 app.is_syncing,
+                app.last_drive_sync_error.as_deref(),
                 app.imdb_ratings_count,
             );
             app.render_bottom_nav(ui, &ctx, 0.0);
@@ -2497,6 +2505,7 @@ mod tests {
                 &mut app.settings,
                 None,
                 false,
+                Some("HTTP 401 unauthorized"),
                 app.imdb_ratings_count,
             );
             app.render_bottom_nav(ui, &ctx, 0.0);
@@ -2524,6 +2533,7 @@ mod tests {
                 &mut app.settings,
                 Some(&tokens),
                 false,
+                Some("Network timeout"),
                 app.imdb_ratings_count,
             );
         });

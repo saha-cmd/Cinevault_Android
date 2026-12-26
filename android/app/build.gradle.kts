@@ -37,8 +37,8 @@ android {
         applicationId = "com.cinevault.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "0.2.0"
+        versionCode = 3
+        versionName = "0.2.1"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -56,9 +56,29 @@ android {
         }
     }
 
+    buildFeatures {
+        buildConfig = true
+    }
+
     buildTypes {
+        debug {
+            manifestPlaceholders["oauthRedirectScheme"] =
+                "com.googleusercontent.apps.880348211637-ngkng2luo334ps4f90k93klrdn8sd1tq"
+            buildConfigField(
+                "String",
+                "OAUTH_CLIENT_ID",
+                "\"880348211637-ngkng2luo334ps4f90k93klrdn8sd1tq.apps.googleusercontent.com\""
+            )
+        }
         release {
             isMinifyEnabled = false
+            manifestPlaceholders["oauthRedirectScheme"] =
+                "com.googleusercontent.apps.880348211637-03v2einnee42ekgkeklodo95asdt1lnt"
+            buildConfigField(
+                "String",
+                "OAUTH_CLIENT_ID",
+                "\"880348211637-03v2einnee42ekgkeklodo95asdt1lnt.apps.googleusercontent.com\""
+            )
             if (hasReleaseSigning) {
                 signingConfig = signingConfigs.getByName("release")
             }

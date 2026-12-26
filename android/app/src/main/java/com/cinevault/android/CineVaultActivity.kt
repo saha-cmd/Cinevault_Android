@@ -106,6 +106,11 @@ class CineVaultActivity : NativeActivity() {
         return lastLaunchError ?: ""
     }
 
+    @Suppress("unused")
+    fun getDefaultOAuthClientId(): String {
+        return BuildConfig.OAUTH_CLIENT_ID
+    }
+
     private fun runOnUiThreadBlocking(block: () -> Boolean): Boolean {
         if (Looper.myLooper() == Looper.getMainLooper()) {
             return block()

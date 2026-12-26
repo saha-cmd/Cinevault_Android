@@ -46,7 +46,7 @@
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data
-                    android:scheme="com.googleusercontent.apps.880348211637-ngkng2luo334ps4f90k93klrdn8sd1tq"
+                    android:scheme="${oauthRedirectScheme}"
                     android:path="/oauth2redirect" />
             </intent-filter>
         </activity>

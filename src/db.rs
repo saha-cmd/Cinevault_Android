@@ -4,7 +4,6 @@ use std::sync::{Arc, Mutex};
 
 use chrono::{Duration, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
-use serde::Deserialize;
 use thiserror::Error;
 
 use crate::models::{
@@ -465,6 +464,20 @@ impl Database {
                     }
                 }
             } else {
+                // Prevent UNIQUE(tmdb_id, media_type) collisions when Desktop exports tmdb_id == 0
+                // or colliding negative IDs for distinct titles.
+                if remote.tmdb_id == 0 {
+                    let mut helper = remote.to_media_item();
+                    helper.ensure_stable_id();
+                    remote.tmdb_id = helper.tmdb_id;
+                } else if remote.tmdb_id < 0
+                    && get_entry_inner(&tx, remote.tmdb_id, &remote.media_type)?.is_some()
+                {
+                    let mut helper = remote.to_media_item();
+                    helper.tmdb_id = 0;
+                    helper.ensure_stable_id();
+                    remote.tmdb_id = helper.tmdb_id;
+                }
                 if remote.date_added.trim().is_empty() {
                     remote.date_added = now_timestamp();
                 }
@@ -901,6 +914,9 @@ fn merge_preserving_local_metadata(
     let mut out = winner.clone();
     out.id = fallback.id;
 
+    if out.tmdb_id == 0 && fallback.tmdb_id != 0 {
+        out.tmdb_id = fallback.tmdb_id;
+    }
     if out.title.trim().is_empty() {
         out.title = fallback.title.clone();
     }
@@ -962,25 +978,131 @@ struct ParsedSyncPayload {
     deleted_items: Vec<DeletedLibraryItem>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(default)]
-struct LegacyV1Envelope {
-    items: Vec<LibraryEntry>,
-    library: Vec<LibraryEntry>,
-    deleted_items: Vec<DeletedLibraryItem>,
-}
+/// Remove `null` object fields and coerce common string/number/bool mismatches so optional
+/// or slightly loosely-typed fields from Desktop never abort a full sync.
+fn sanitize_entry_value(val: &mut serde_json::Value) {
+    let Some(map) = val.as_object_mut() else {
+        return;
+    };
+    map.retain(|_, v| !v.is_null());
 
-impl Default for LegacyV1Envelope {
-    fn default() -> Self {
-        Self {
-            items: Vec::new(),
-            library: Vec::new(),
-            deleted_items: Vec::new(),
+    const INT_FIELDS: &[&str] = &[
+        "id",
+        "tmdb_id",
+        "runtime",
+        "total_seasons",
+        "total_episodes",
+        "personal_rating",
+        "current_season",
+        "current_episode",
+        "paused_at_seconds",
+    ];
+    for &field in INT_FIELDS {
+        if let Some(v) = map.get_mut(field) {
+            if let Some(s) = v.as_str() {
+                let parsed = s
+                    .trim()
+                    .parse::<i64>()
+                    .or_else(|_| s.trim().parse::<f64>().map(|f| f.round() as i64));
+                if let Ok(n) = parsed {
+                    *v = serde_json::json!(n);
+                }
+            } else if let Some(f) = v.as_f64()
+                && !v.is_i64()
+                && !v.is_u64()
+            {
+                *v = serde_json::json!(f.round() as i64);
+            }
         }
+    }
+
+    const FLOAT_FIELDS: &[&str] = &["tmdb_rating", "imdb_rating"];
+    for &field in FLOAT_FIELDS {
+        if let Some(v) = map.get_mut(field)
+            && let Some(s) = v.as_str()
+            && let Ok(f) = s.trim().parse::<f64>()
+        {
+            *v = serde_json::json!(f);
+        }
+    }
+
+    if let Some(v) = map.get_mut("is_anime") {
+        if let Some(n) = v.as_i64() {
+            *v = serde_json::json!(n != 0);
+        } else if let Some(s) = v.as_str() {
+            let lower = s.trim().to_ascii_lowercase();
+            if lower == "true" || lower == "1" {
+                *v = serde_json::json!(true);
+            } else if lower == "false" || lower == "0" {
+                *v = serde_json::json!(false);
+            }
+        }
+    }
+
+    if let Some(v) = map.get_mut("release_year")
+        && let Some(n) = v.as_i64()
+    {
+        *v = serde_json::json!(n.to_string());
     }
 }
 
-/// Parse `v2`, `v1`, raw `LibraryEntry[]`, or empty `{}` payloads.
+fn sanitize_deleted_value(val: &mut serde_json::Value) {
+    let Some(map) = val.as_object_mut() else {
+        return;
+    };
+    map.retain(|_, v| !v.is_null());
+    if let Some(v) = map.get_mut("tmdb_id")
+        && let Some(s) = v.as_str()
+        && let Ok(n) = s.trim().parse::<i64>()
+    {
+        *v = serde_json::json!(n);
+    }
+}
+
+fn deserialize_items_resilient(raw: Option<serde_json::Value>) -> Vec<LibraryEntry> {
+    let Some(serde_json::Value::Array(arr)) = raw else {
+        return Vec::new();
+    };
+    let mut items = Vec::with_capacity(arr.len());
+    let mut skipped = 0usize;
+    for (idx, mut entry_val) in arr.into_iter().enumerate() {
+        sanitize_entry_value(&mut entry_val);
+        match serde_json::from_value::<LibraryEntry>(entry_val) {
+            Ok(entry) => items.push(entry),
+            Err(err) => {
+                skipped += 1;
+                log::warn!("[DriveSync] Skipped malformed library entry at index {idx}: {err}");
+            }
+        }
+    }
+    if skipped > 0 {
+        log::warn!(
+            "[DriveSync] Parsed {} entries, skipped {} malformed entries",
+            items.len(),
+            skipped
+        );
+    }
+    items
+}
+
+fn deserialize_deleted_resilient(raw: Option<serde_json::Value>) -> Vec<DeletedLibraryItem> {
+    let Some(serde_json::Value::Array(arr)) = raw else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for (idx, mut del_val) in arr.into_iter().enumerate() {
+        sanitize_deleted_value(&mut del_val);
+        match serde_json::from_value::<DeletedLibraryItem>(del_val) {
+            Ok(item) => out.push(item),
+            Err(err) => {
+                log::warn!("[DriveSync] Skipped malformed tombstone at index {idx}: {err}");
+            }
+        }
+    }
+    out
+}
+
+/// Parse `v2`, `v1`, raw `LibraryEntry[]`, or empty `{}` payloads resiliently.
 fn parse_sync_payload(raw_json: &str) -> Result<ParsedSyncPayload, DbError> {
     let trimmed = raw_json.trim();
     if trimmed.is_empty() || trimmed == "{}" {
@@ -988,37 +1110,35 @@ fn parse_sync_payload(raw_json: &str) -> Result<ParsedSyncPayload, DbError> {
     }
 
     let val: serde_json::Value = serde_json::from_str(trimmed)?;
-    match &val {
-        serde_json::Value::Array(_) => {
-            let items: Vec<LibraryEntry> = serde_json::from_value(val)?;
-            Ok(ParsedSyncPayload {
-                items,
-                deleted_items: Vec::new(),
-            })
-        }
-        serde_json::Value::Object(map) => {
+    match val {
+        serde_json::Value::Array(_) => Ok(ParsedSyncPayload {
+            items: deserialize_items_resilient(Some(val)),
+            deleted_items: Vec::new(),
+        }),
+        serde_json::Value::Object(mut map) => {
             if map.is_empty() {
                 return Ok(ParsedSyncPayload::default());
             }
             let version = map.get("version").and_then(|v| v.as_u64()).unwrap_or(1);
-            if version >= 2 {
-                let env: ExportEnvelope = serde_json::from_value(val)?;
-                Ok(ParsedSyncPayload {
-                    items: env.items,
-                    deleted_items: env.deleted_items,
-                })
+            let raw_items = map.remove("items").filter(|v| !v.is_null());
+            let raw_legacy_library = map.remove("library").filter(|v| !v.is_null());
+            let raw_deleted = map.remove("deleted_items").filter(|v| !v.is_null());
+
+            let items = if version >= 2 {
+                deserialize_items_resilient(raw_items.or(raw_legacy_library))
             } else {
-                let legacy: LegacyV1Envelope = serde_json::from_value(val)?;
-                let items = if !legacy.items.is_empty() {
-                    legacy.items
+                let primary = deserialize_items_resilient(raw_items);
+                if !primary.is_empty() {
+                    primary
                 } else {
-                    legacy.library
-                };
-                Ok(ParsedSyncPayload {
-                    items,
-                    deleted_items: legacy.deleted_items,
-                })
-            }
+                    deserialize_items_resilient(raw_legacy_library)
+                }
+            };
+            let deleted_items = deserialize_deleted_resilient(raw_deleted);
+            Ok(ParsedSyncPayload {
+                items,
+                deleted_items,
+            })
         }
         _ => Ok(ParsedSyncPayload::default()),
     }
@@ -1193,6 +1313,61 @@ mod tests {
         assert_eq!(summary.inserted, 1);
         let imported = db.get_entry(902, "movie").unwrap().unwrap();
         assert_eq!(imported.status, WatchStatus::WatchLater);
+    }
+
+    #[test]
+    fn merge_desktop_payload_with_zero_tmdb_ids_nulls_and_extra_fields_preserves_all() {
+        let db = Database::open_in_memory().unwrap();
+        let mut items = Vec::new();
+        for i in 1..=68 {
+            let media_type = if i % 2 == 0 { "movie" } else { "tv" };
+            let imdb_id = format!("tt{i:07}");
+            items.push(serde_json::json!({
+                "tmdb_id": 0,
+                "media_type": media_type,
+                "is_anime": if i % 5 == 0 { 1 } else { 0 },
+                "title": format!("Desktop Title {i}"),
+                "original_title": null,
+                "tagline": null,
+                "overview": null,
+                "release_year": 2024,
+                "poster_path": null,
+                "imdb_id": imdb_id,
+                "imdb_rating": "8.4",
+                "genres": null,
+                "runtime": "115",
+                "status": if i % 3 == 0 { "Plan to Watch" } else { "Watching" },
+                "priority": "High",
+                "personal_notes": null,
+                "current_season": "1",
+                "current_episode": "2",
+                "date_added": "2026-10-01T00:00:00Z",
+                "date_updated": "2026-10-02T00:00:00Z"
+            }));
+        }
+        let payload = serde_json::json!({
+            "app": "CineVault",
+            "version": 2,
+            "exported_at": "2026-12-26T12:00:00Z",
+            "count": 68,
+            "items": items,
+            "deleted_items": null
+        });
+
+        let summary = db
+            .merge_remote_sync(&serde_json::to_string(&payload).unwrap())
+            .unwrap();
+        assert_eq!(summary.inserted, 68);
+        let stored = db.list_library().unwrap();
+        assert_eq!(stored.len(), 68);
+        assert!(stored.iter().all(|e| e.tmdb_id != 0));
+
+        // Re-merging the same payload must match existing entries via imdb_id and not duplicate.
+        let second = db
+            .merge_remote_sync(&serde_json::to_string(&payload).unwrap())
+            .unwrap();
+        assert_eq!(second.inserted, 0);
+        assert_eq!(db.list_library().unwrap().len(), 68);
     }
 
     fn format_timestamp_offset(days: i64) -> String {

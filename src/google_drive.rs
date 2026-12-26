@@ -11,9 +11,23 @@ use crate::models::{SyncMergeSummary, now_timestamp};
 
 pub const DEFAULT_ANDROID_CLIENT_ID: &str =
     "880348211637-ngkng2luo334ps4f90k93klrdn8sd1tq.apps.googleusercontent.com";
+pub const DEFAULT_ANDROID_RELEASE_CLIENT_ID: &str =
+    "880348211637-03v2einnee42ekgkeklodo95asdt1lnt.apps.googleusercontent.com";
 pub const DRIVE_FILE_SCOPE: &str = "https://www.googleapis.com/auth/drive.file";
 pub const DRIVE_FOLDER_NAME: &str = "CineVault";
 pub const DRIVE_SYNC_FILENAME: &str = "cinevault_library.json";
+
+/// Resolve the build-variant default OAuth client ID (via Android `BuildConfig` on device,
+/// falling back to `DEFAULT_ANDROID_CLIENT_ID` on host tests).
+pub fn default_android_client_id() -> String {
+    #[cfg(target_os = "android")]
+    if let Some(id) = crate::android_bridge::default_oauth_client_id()
+        && !id.trim().is_empty()
+    {
+        return id.trim().to_string();
+    }
+    DEFAULT_ANDROID_CLIENT_ID.to_string()
+}
 
 #[derive(Debug, Error)]
 pub enum DriveError {
@@ -160,9 +174,9 @@ fn fill_random_bytes(buf: &mut [u8]) {
 /// Generate a 64-char PKCE `code_verifier`, SHA-256 `S256` `code_challenge`, and `state`.
 pub fn create_pkce_session(client_id: &str) -> PkceSession {
     let effective_client_id = if client_id.trim().is_empty() {
-        DEFAULT_ANDROID_CLIENT_ID
+        default_android_client_id()
     } else {
-        client_id.trim()
+        client_id.trim().to_string()
     };
 
     // 48 random bytes -> 64 Base64URL-no-pad characters
@@ -179,7 +193,7 @@ pub fn create_pkce_session(client_id: &str) -> PkceSession {
 
     let prefix = effective_client_id
         .strip_suffix(".apps.googleusercontent.com")
-        .unwrap_or(effective_client_id);
+        .unwrap_or(&effective_client_id);
     let redirect_uri = format!("com.googleusercontent.apps.{prefix}:/oauth2redirect");
 
     PkceSession {
@@ -187,7 +201,7 @@ pub fn create_pkce_session(client_id: &str) -> PkceSession {
         code_challenge,
         state,
         redirect_uri,
-        client_id: effective_client_id.to_string(),
+        client_id: effective_client_id,
     }
 }
 
@@ -338,11 +352,66 @@ struct DriveFilesListResponse {
     files: Vec<DriveFileMetadata>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 struct DriveFileMetadata {
     id: String,
-    #[allow(dead_code)]
+    #[serde(default)]
     name: Option<String>,
+    #[serde(default)]
+    modified_time: Option<String>,
+    #[serde(default)]
+    size: Option<String>,
+    #[serde(default)]
+    parents: Option<Vec<String>>,
+}
+
+fn parse_drive_size(size: Option<&str>) -> u64 {
+    size.and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(0)
+}
+
+fn describe_drive_file(f: &DriveFileMetadata) -> String {
+    let size = f.size.as_deref().unwrap_or("?");
+    let modified = f.modified_time.as_deref().unwrap_or("?");
+    let parents = f
+        .parents
+        .as_ref()
+        .map(|p| p.join(","))
+        .unwrap_or_default();
+    if parents.is_empty() {
+        format!("id={} size={} modifiedTime={}", f.id, size, modified)
+    } else {
+        format!(
+            "id={} size={} modifiedTime={} parents=[{}]",
+            f.id, size, modified, parents
+        )
+    }
+}
+
+/// Select the most recently modified non-empty Drive file (falling back to newest overall).
+fn select_best_drive_file(files: &[DriveFileMetadata]) -> Option<&DriveFileMetadata> {
+    if files.is_empty() {
+        return None;
+    }
+    if files.len() > 1 {
+        let summary: Vec<String> = files.iter().map(describe_drive_file).collect();
+        log::warn!(
+            "[DriveSync] Multiple '{}' files found ({}): {}",
+            DRIVE_SYNC_FILENAME,
+            files.len(),
+            summary.join(" | ")
+        );
+    }
+
+    files.iter().max_by(|a, b| {
+        let a_non_empty = parse_drive_size(a.size.as_deref()) > 0;
+        let b_non_empty = parse_drive_size(b.size.as_deref()) > 0;
+        a_non_empty.cmp(&b_non_empty).then_with(|| {
+            let am = a.modified_time.as_deref().unwrap_or("");
+            let bm = b.modified_time.as_deref().unwrap_or("");
+            am.cmp(bm)
+        })
+    })
 }
 
 fn encode_form_body(pairs: &[(&str, &str)]) -> String {
@@ -423,13 +492,13 @@ pub async fn ensure_valid_tokens(
     }
 
     let client_id = if tokens.client_id.trim().is_empty() {
-        DEFAULT_ANDROID_CLIENT_ID
+        default_android_client_id()
     } else {
-        tokens.client_id.trim()
+        tokens.client_id.trim().to_string()
     };
 
     let form_body = encode_form_body(&[
-        ("client_id", client_id),
+        ("client_id", client_id.as_str()),
         ("refresh_token", tokens.refresh_token.as_str()),
         ("grant_type", "refresh_token"),
     ]);
@@ -483,8 +552,8 @@ async fn fetch_drive_user_email(client: &Client, access_token: &str) -> Option<S
 
 /// Perform full bidirectional Drive sync:
 /// 1. Ensure valid OAuth token
-/// 2. Find or create `CineVault` folder
-/// 3. Find `cinevault_library.json`
+/// 2. Find all matching `CineVault` folders (ordered by `modifiedTime desc`), or create one
+/// 3. Find the most recently modified non-empty `cinevault_library.json` across matching folders
 /// 4. If absent: initial multipart upload of local `export_v2_json_string()`
 /// 5. If present: download -> `db.merge_remote_sync()` -> re-export -> multipart PATCH update
 pub async fn sync_library_with_drive(
@@ -493,26 +562,59 @@ pub async fn sync_library_with_drive(
     tokens_path: &Path,
 ) -> Result<(SyncMergeSummary, String), DriveError> {
     let mut tokens = ensure_valid_tokens(client, tokens_path).await?;
-    let folder_id = find_or_create_cinevault_folder(client, &tokens.access_token).await?;
-    let existing_file = find_file_in_folder(client, &tokens.access_token, &folder_id).await?;
+    let folder_ids = find_or_create_cinevault_folders(client, &tokens.access_token).await?;
+    let best_file = find_file_across_folders(client, &tokens.access_token, &folder_ids).await?;
 
-    let summary = if let Some(file_id) = existing_file {
+    let (active_folder_id, summary) = if let Some(file_meta) = best_file {
+        let folder_id = file_meta
+            .parents
+            .as_ref()
+            .and_then(|p| p.first().cloned())
+            .unwrap_or_else(|| folder_ids[0].clone());
+        let file_id = file_meta.id.clone();
         let remote_json = download_file_content(client, &tokens.access_token, &file_id).await?;
+        let (remote_count, remote_deleted_count) = inspect_remote_counts(&remote_json);
         let summary = db.merge_remote_sync(&remote_json)?;
+        let local_after = db.list_library()?.len();
+        log::info!(
+            "[DriveSync] Synced folder_id={} file_id={} remote_bytes={} remote_count={} remote_deleted={} merged=(+{} / ~{} / -{} / ={}) local_count_after={}",
+            folder_id,
+            file_id,
+            remote_json.len(),
+            remote_count,
+            remote_deleted_count,
+            summary.inserted,
+            summary.updated,
+            summary.deleted,
+            summary.unchanged,
+            local_after
+        );
         let merged_json = db.export_v2_json_string()?;
         patch_sync_file(client, &tokens.access_token, &file_id, &merged_json).await?;
-        summary
+        (folder_id, summary)
     } else {
+        let folder_id = folder_ids[0].clone();
         let local_json = db.export_v2_json_string()?;
-        create_sync_file(client, &tokens.access_token, &folder_id, &local_json).await?;
+        let new_file_id =
+            create_sync_file(client, &tokens.access_token, &folder_id, &local_json).await?;
         let total = db.list_library()?.len();
-        SyncMergeSummary {
-            inserted: 0,
-            updated: 0,
-            deleted: 0,
-            unchanged: total,
-        }
+        log::info!(
+            "[DriveSync] Created initial sync file folder_id={} file_id={} local_count={}",
+            folder_id,
+            new_file_id,
+            total
+        );
+        (
+            folder_id,
+            SyncMergeSummary {
+                inserted: 0,
+                updated: 0,
+                deleted: 0,
+                unchanged: total,
+            },
+        )
     };
+    let _ = active_folder_id;
 
     let synced_at = now_timestamp();
     tokens.last_synced_at = synced_at.clone();
@@ -521,10 +623,34 @@ pub async fn sync_library_with_drive(
     Ok((summary, synced_at))
 }
 
-async fn find_or_create_cinevault_folder(
+fn inspect_remote_counts(raw_json: &str) -> (usize, usize) {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_json) else {
+        return (0, 0);
+    };
+    match val {
+        serde_json::Value::Array(arr) => (arr.len(), 0),
+        serde_json::Value::Object(map) => {
+            let items = map
+                .get("items")
+                .or_else(|| map.get("library"))
+                .and_then(|v| v.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0);
+            let deleted = map
+                .get("deleted_items")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0);
+            (items, deleted)
+        }
+        _ => (0, 0),
+    }
+}
+
+async fn find_or_create_cinevault_folders(
     client: &Client,
     access_token: &str,
-) -> Result<String, DriveError> {
+) -> Result<Vec<String>, DriveError> {
     let q = format!(
         "name = '{DRIVE_FOLDER_NAME}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false"
     );
@@ -532,7 +658,8 @@ async fn find_or_create_cinevault_folder(
         .get("https://www.googleapis.com/drive/v3/files")
         .query(&[
             ("q", q.as_str()),
-            ("fields", "files(id,name)"),
+            ("orderBy", "modifiedTime desc"),
+            ("fields", "files(id,name,modifiedTime,size,parents)"),
             ("spaces", "drive"),
         ])
         .bearer_auth(access_token)
@@ -546,8 +673,17 @@ async fn find_or_create_cinevault_folder(
     }
 
     let list: DriveFilesListResponse = resp.json().await?;
-    if let Some(folder) = list.files.into_iter().next() {
-        return Ok(folder.id);
+    if !list.files.is_empty() {
+        if list.files.len() > 1 {
+            let summary: Vec<String> = list.files.iter().map(describe_drive_file).collect();
+            log::warn!(
+                "[DriveSync] Multiple '{}' folders found ({}): {}",
+                DRIVE_FOLDER_NAME,
+                list.files.len(),
+                summary.join(" | ")
+            );
+        }
+        return Ok(list.files.into_iter().map(|f| f.id).collect());
     }
 
     let create_resp = client
@@ -570,14 +706,19 @@ async fn find_or_create_cinevault_folder(
     }
 
     let created: DriveFileMetadata = create_resp.json().await?;
-    Ok(created.id)
+    log::info!(
+        "[DriveSync] Created '{}' folder id={}",
+        DRIVE_FOLDER_NAME,
+        created.id
+    );
+    Ok(vec![created.id])
 }
 
-async fn find_file_in_folder(
+async fn find_files_in_folder(
     client: &Client,
     access_token: &str,
     folder_id: &str,
-) -> Result<Option<String>, DriveError> {
+) -> Result<Vec<DriveFileMetadata>, DriveError> {
     let q = format!(
         "name = '{DRIVE_SYNC_FILENAME}' and '{folder_id}' in parents and trashed = false"
     );
@@ -585,7 +726,8 @@ async fn find_file_in_folder(
         .get("https://www.googleapis.com/drive/v3/files")
         .query(&[
             ("q", q.as_str()),
-            ("fields", "files(id,name)"),
+            ("orderBy", "modifiedTime desc"),
+            ("fields", "files(id,name,modifiedTime,size,parents)"),
             ("spaces", "drive"),
         ])
         .bearer_auth(access_token)
@@ -599,7 +741,25 @@ async fn find_file_in_folder(
     }
 
     let list: DriveFilesListResponse = resp.json().await?;
-    Ok(list.files.into_iter().next().map(|f| f.id))
+    Ok(list.files)
+}
+
+async fn find_file_across_folders(
+    client: &Client,
+    access_token: &str,
+    folder_ids: &[String],
+) -> Result<Option<DriveFileMetadata>, DriveError> {
+    let mut candidates: Vec<DriveFileMetadata> = Vec::new();
+    for folder_id in folder_ids {
+        let mut files = find_files_in_folder(client, access_token, folder_id).await?;
+        for f in &mut files {
+            if f.parents.is_none() {
+                f.parents = Some(vec![folder_id.clone()]);
+            }
+        }
+        candidates.extend(files);
+    }
+    Ok(select_best_drive_file(&candidates).cloned())
 }
 
 async fn download_file_content(
@@ -761,5 +921,35 @@ mod tests {
         assert!(!tokens.needs_refresh(900));
         assert!(tokens.needs_refresh(940));
         assert!(tokens.needs_refresh(1000));
+    }
+
+    #[test]
+    fn select_best_drive_file_prefers_newest_non_empty() {
+        let files = vec![
+            DriveFileMetadata {
+                id: "empty-newest".into(),
+                name: Some(DRIVE_SYNC_FILENAME.into()),
+                modified_time: Some("2026-12-26T12:00:00Z".into()),
+                size: Some("0".into()),
+                parents: Some(vec!["folder-a".into()]),
+            },
+            DriveFileMetadata {
+                id: "older-small".into(),
+                name: Some(DRIVE_SYNC_FILENAME.into()),
+                modified_time: Some("2026-12-20T10:00:00Z".into()),
+                size: Some("2048".into()),
+                parents: Some(vec!["folder-b".into()]),
+            },
+            DriveFileMetadata {
+                id: "newer-full".into(),
+                name: Some(DRIVE_SYNC_FILENAME.into()),
+                modified_time: Some("2026-12-25T15:30:00Z".into()),
+                size: Some("42000".into()),
+                parents: Some(vec!["folder-a".into()]),
+            },
+        ];
+        let best = select_best_drive_file(&files).unwrap();
+        assert_eq!(best.id, "newer-full");
+        assert!(select_best_drive_file(&[]).is_none());
     }
 }

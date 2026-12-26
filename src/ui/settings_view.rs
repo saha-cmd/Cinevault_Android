@@ -56,6 +56,7 @@ pub fn render_settings_view(
     settings: &mut AppSettings,
     drive_tokens: Option<&GoogleDriveTokens>,
     is_syncing: bool,
+    last_sync_error: Option<&str>,
     imdb_count: usize,
 ) -> Option<SettingsAction> {
     let mut action: Option<SettingsAction> = None;
@@ -115,6 +116,7 @@ pub fn render_settings_view(
         settings,
         drive_tokens,
         is_syncing,
+        last_sync_error,
         &mut action,
     );
 
@@ -648,6 +650,7 @@ fn render_drive_hero_card(
     settings: &mut AppSettings,
     drive_tokens: Option<&GoogleDriveTokens>,
     is_syncing: bool,
+    last_sync_error: Option<&str>,
     action: &mut Option<SettingsAction>,
 ) {
     let rounding = CornerRadius::same(16);
@@ -782,6 +785,16 @@ fn render_drive_hero_card(
                         .color(theme::TEXT_MUTED)
                         .size(11.5),
                 );
+                if let Some(err) = last_sync_error
+                    && !err.trim().is_empty()
+                {
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(format!("Sync error: {err}"))
+                            .color(theme::TEXT_DANGER)
+                            .size(11.5),
+                    );
+                }
                 ui.add_space(10.0);
 
                 ui.horizontal(|ui| {

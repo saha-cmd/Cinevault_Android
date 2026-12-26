@@ -180,6 +180,19 @@ pub fn emit_lifecycle_signal(signal: LifecycleSignal) {
     }
 }
 
+/// Read the build-variant default Google OAuth Android Client ID from `BuildConfig`.
+pub fn default_oauth_client_id() -> Option<String> {
+    #[cfg(target_os = "android")]
+    {
+        android_jni::read_default_oauth_client_id()
+    }
+
+    #[cfg(not(target_os = "android"))]
+    {
+        None
+    }
+}
+
 /// Read current Android system bar / cutout insets in physical pixels.
 pub fn safe_area_insets() -> SafeAreaInsets {
     #[cfg(target_os = "android")]
@@ -472,6 +485,27 @@ mod android_jni {
             Ok(PathBuf::from(path_rust))
         })
         .ok()
+    }
+
+    pub fn read_default_oauth_client_id() -> Option<String> {
+        with_activity("getDefaultOAuthClientId", |env, activity| {
+            let obj = env
+                .call_method(
+                    activity,
+                    "getDefaultOAuthClientId",
+                    "()Ljava/lang/String;",
+                    &[],
+                )?
+                .l()?;
+            if obj.is_null() {
+                return Ok(String::new());
+            }
+            let jstr = JString::from(obj);
+            let id: String = env.get_string(&jstr)?.into();
+            Ok(id)
+        })
+        .ok()
+        .filter(|s| !s.trim().is_empty())
     }
 
     pub fn read_safe_area_insets() -> Option<SafeAreaInsets> {
