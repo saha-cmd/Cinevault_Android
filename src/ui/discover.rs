@@ -9,46 +9,6 @@ use crate::models::{
 use crate::ui::poster_card;
 use crate::ui::theme;
 
-/// UI-only primary category filter pills on Discover Home (keeps canonical `MediaCategory` untouched).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum DiscoverCategoryTab {
-    #[default]
-    All,
-    Movies,
-    WebSeries,
-    Anime,
-    Documentaries,
-}
-
-impl DiscoverCategoryTab {
-    pub const ALL: [DiscoverCategoryTab; 5] = [
-        DiscoverCategoryTab::All,
-        DiscoverCategoryTab::Movies,
-        DiscoverCategoryTab::WebSeries,
-        DiscoverCategoryTab::Anime,
-        DiscoverCategoryTab::Documentaries,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            DiscoverCategoryTab::All => "All",
-            DiscoverCategoryTab::Movies => "Movies",
-            DiscoverCategoryTab::WebSeries => "Web Series",
-            DiscoverCategoryTab::Anime => "Anime",
-            DiscoverCategoryTab::Documentaries => "Documentaries",
-        }
-    }
-
-    pub fn to_media_category(self) -> MediaCategory {
-        match self {
-            DiscoverCategoryTab::All | DiscoverCategoryTab::Documentaries => MediaCategory::All,
-            DiscoverCategoryTab::Movies => MediaCategory::Movie,
-            DiscoverCategoryTab::WebSeries => MediaCategory::WebSeries,
-            DiscoverCategoryTab::Anime => MediaCategory::Anime,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BecauseWatchingBucket {
     #[default]
@@ -77,7 +37,6 @@ impl BecauseWatchingBucket {
 }
 
 pub struct DiscoverState {
-    pub selected_tab: DiscoverCategoryTab,
     pub selected_category: MediaCategory,
     pub selected_genre: MediaGenre,
     pub items: Vec<MediaItem>,
@@ -93,12 +52,12 @@ pub struct DiscoverState {
     pub because_watching_set: SimilarGenreSet,
     pub because_watching_bucket: BecauseWatchingBucket,
     pub because_watching_loading: bool,
+    pub show_filter_rows: bool,
 }
 
 impl Default for DiscoverState {
     fn default() -> Self {
         Self {
-            selected_tab: DiscoverCategoryTab::All,
             selected_category: MediaCategory::All,
             selected_genre: MediaGenre::All,
             items: Vec::new(),
@@ -114,6 +73,7 @@ impl Default for DiscoverState {
             because_watching_set: SimilarGenreSet::default(),
             because_watching_bucket: BecauseWatchingBucket::All,
             because_watching_loading: false,
+            show_filter_rows: true,
         }
     }
 }
@@ -143,66 +103,35 @@ pub fn render_discover_view(
 ) -> Option<DiscoverAction> {
     let mut action: Option<DiscoverAction> = None;
 
-    // 1. Row 1: Primary Category Tabs (~29dp compact capsule pills)
-    egui::ScrollArea::horizontal()
-        .id_salt("discover_category_pills")
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 7.0;
-                for tab in DiscoverCategoryTab::ALL {
-                    let active = state.selected_tab == tab;
-                    if paint_category_pill(ui, tab.label(), active).clicked() && !active {
-                        state.selected_tab = tab;
-                        state.selected_category = tab.to_media_category();
-                        state.hero_index = 0;
-                        action = Some(DiscoverAction::SwitchFilter(
-                            state.selected_category,
-                            state.selected_genre,
-                        ));
+    if state.show_filter_rows {
+        // Secondary Genre Chips (~24dp sleek compact capsule chips, translucent active state)
+        egui::ScrollArea::horizontal()
+            .id_salt("discover_genre_chips")
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    for genre in MediaGenre::ALL {
+                        let active = state.selected_genre == genre;
+                        if paint_genre_chip(ui, genre.label(), active).clicked() && !active {
+                            state.selected_genre = genre;
+                            state.hero_index = 0;
+                            action = Some(DiscoverAction::SwitchFilter(
+                                state.selected_category,
+                                genre,
+                            ));
+                        }
                     }
-                }
+                });
             });
-        });
 
-    ui.add_space(5.0);
+        ui.add_space(9.0);
+    }
 
-    // 2. Row 2: Secondary Genre Chips (~24dp sleek compact capsule chips, translucent active state)
-    egui::ScrollArea::horizontal()
-        .id_salt("discover_genre_chips")
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                for genre in MediaGenre::ALL {
-                    let active = state.selected_genre == genre;
-                    if paint_genre_chip(ui, genre.label(), active).clicked() && !active {
-                        state.selected_genre = genre;
-                        state.hero_index = 0;
-                        action = Some(DiscoverAction::SwitchFilter(
-                            state.selected_category,
-                            genre,
-                        ));
-                    }
-                }
-            });
-        });
-
-    ui.add_space(9.0);
-
-    // Filter out Completed items + optional UI-only Documentaries filter
+    // Filter out Completed items
     let visible_items: Vec<MediaItem> = state
         .items
         .iter()
         .filter(|item| !status_index.is_completed(item.tmdb_id, &item.media_type, &item.imdb_id))
-        .filter(|item| {
-            if state.selected_tab == DiscoverCategoryTab::Documentaries {
-                item.genres
-                    .iter()
-                    .any(|g| g.to_lowercase().contains("documentary"))
-                    || item.overview.to_lowercase().contains("documentary")
-            } else {
-                true
-            }
-        })
         .cloned()
         .collect();
 
@@ -546,58 +475,6 @@ pub fn render_discover_view(
 
     ui.add_space(8.0);
     action
-}
-
-fn paint_category_pill(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
-    let font = egui::FontId::proportional(12.5);
-    let fg = if active {
-        theme::PRIMARY_TEXT
-    } else {
-        theme::TEXT_NAV_INACTIVE
-    };
-    let galley = ui.painter().layout_no_wrap(label.to_string(), font, fg);
-    let width = (galley.size().x + 24.0).max(46.0);
-    let height = 29.0;
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
-
-    let painter = ui.painter();
-    let rounding = CornerRadius::same(255);
-    if active {
-        // Subtle soft gold outer rim glow
-        painter.rect_stroke(
-            rect.expand(1.5),
-            rounding,
-            Stroke::new(2.0, Color32::from_rgba_premultiplied(36, 28, 12, 42)),
-            egui::StrokeKind::Outside,
-        );
-        painter.rect_filled(rect, rounding, theme::PRIMARY);
-        painter.rect_stroke(
-            rect,
-            rounding,
-            Stroke::new(1.0, theme::PRIMARY_HOVER),
-            egui::StrokeKind::Inside,
-        );
-    } else {
-        let bg = if resp.hovered() {
-            theme::BG_CARD_HOVER
-        } else {
-            theme::BG_CARD
-        };
-        painter.rect_filled(rect, rounding, bg);
-        painter.rect_stroke(
-            rect,
-            rounding,
-            Stroke::new(1.0, theme::BORDER_SUBTLE),
-            egui::StrokeKind::Inside,
-        );
-    }
-
-    let text_pos = Pos2::new(
-        rect.center().x - galley.size().x * 0.5,
-        rect.center().y - galley.size().y * 0.5,
-    );
-    painter.galley(text_pos, galley, fg);
-    resp
 }
 
 fn paint_genre_chip(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
