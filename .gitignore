@@ -1,0 +1,65 @@
+# Secrets, API Keys, OAuth & Signing
+.env
+*.env
+client_secrets.json
+*client_secret*.json
+credentials.json
+google-services.json
+auth_state.json
+google_drive_tokens.json
+*tokens*.json
+tokens/
+*.token
+app_settings.json
+keystore.properties
+android/local.properties
+*.jks
+*.keystore
+
+# Notebook Automation Private State
+.notebook_config.local.json
+.notebook-browser-profile/
+.notebook-venv/
+*storage_state*.json
+playwright-report/
+test-results/
+*.har
+
+# Local Databases, Runtime Data & Generated Notebook Bundles
+cache/
+*cache*.json
+project_source_bundle.md
+cinevault.db
+cinevault.db-wal
+cinevault.db-shm
+*.db
+*.sqlite
+*.sqlite3
+cinevault_library.json
+
+# Rust, Android NDK, Gradle & Helper Dependencies
+target/
+**/*.rs.bk
+build/
+.gradle/
+android/.gradle/
+android/build/
+android/app/build/
+android/app/src/main/jniLibs/
+node_modules/
+scripts/notebook_sync/node_modules/
+out/
+dist/
+*.so
+*.aab
+*.apk
+*.ap_
+*.dex
+*.msi
+*.exe
+
+# IDE & OS Files
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

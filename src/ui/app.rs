@@ -1,0 +1,1756 @@
+use std::time::{Duration, Instant};
+
+use egui::{Color32, CornerRadius, Pos2, Rect, Sense, Stroke, Vec2};
+use tokio::sync::mpsc;
+
+use crate::android_bridge::{self, LifecycleSignal, SafBridgeEvent};
+use crate::config::{AppPaths, AppSettings};
+use crate::db::{Database, LibraryStatusIndex};
+use crate::google_drive::{self, GoogleDriveTokens, PkceSession};
+use crate::image_cache::ImageCache;
+use crate::imdb;
+use crate::media_service;
+use crate::models::{AppEvent, LibraryEntry, MediaCategory, MediaGenre, MediaItem, WatchStatus};
+use crate::ui::details_view::{DetailsAction, DetailsState, render_details_view};
+use crate::ui::discover::{
+    DiscoverAction, DiscoverCategoryTab, DiscoverState, render_discover_view,
+};
+use crate::ui::library::{LibraryAction, LibraryState, render_library_view};
+use crate::ui::poster_card::{StatusSheetAction, render_status_bottom_sheet};
+use crate::ui::settings_view::{SettingsAction, render_settings_view};
+use crate::ui::theme;
+use crate::ui::trending_list::{
+    TrendingListAction, TrendingListState, render_trending_list_view,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveTab {
+    Discover,
+    Library,
+    Settings,
+}
+
+struct ToastBanner {
+    message: String,
+    is_error: bool,
+    expires_at: Instant,
+}
+
+pub struct CineVaultApp {
+    rt: tokio::runtime::Runtime,
+    paths: AppPaths,
+    settings: AppSettings,
+    db: Database,
+    client: reqwest::Client,
+    image_cache: ImageCache,
+
+    event_tx: mpsc::UnboundedSender<AppEvent>,
+    event_rx: mpsc::UnboundedReceiver<AppEvent>,
+    oauth_rx: mpsc::UnboundedReceiver<String>,
+    saf_rx: mpsc::UnboundedReceiver<SafBridgeEvent>,
+    lifecycle_rx: mpsc::UnboundedReceiver<LifecycleSignal>,
+
+    active_tab: ActiveTab,
+    trending_list_open: bool,
+    background_enabled: bool,
+    discover: DiscoverState,
+    trending_list: TrendingListState,
+    library_state: LibraryState,
+    details: Option<DetailsState>,
+    status_sheet_item: Option<MediaItem>,
+
+    library_entries: Vec<LibraryEntry>,
+    continue_watching: Vec<LibraryEntry>,
+    status_index: LibraryStatusIndex,
+    imdb_ratings_count: usize,
+
+    // Global Search Bar (300ms debounced + 8-item autocomplete)
+    search_query: String,
+    search_dirty_at: Option<Instant>,
+    search_dispatched_query: String,
+    autocomplete_items: Vec<MediaItem>,
+    autocomplete_open: bool,
+
+    // Google Drive OAuth & Sync Scheduler
+    drive_tokens: Option<GoogleDriveTokens>,
+    pending_pkce: Option<PkceSession>,
+    is_syncing: bool,
+    pending_sync_deadline: Option<Instant>,
+
+    toast: Option<ToastBanner>,
+}
+
+impl CineVaultApp {
+    /// Construct the production app backed by `<internal_data_path>`.
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        theme::apply_noir_gold_theme(&cc.egui_ctx);
+        let paths = AppPaths::resolve();
+        let _ = paths.ensure_dirs();
+        let db = Database::open(&paths.db_path).expect("failed to open CineVault SQLite database");
+        Self::with_parts(paths, db, Some(cc.egui_ctx.clone()), true)
+    }
+
+    /// Construct with explicit `AppPaths` and `Database` (used by tests as well).
+    pub fn with_parts(
+        paths: AppPaths,
+        db: Database,
+        egui_ctx: Option<egui::Context>,
+        start_background_tasks: bool,
+    ) -> Self {
+        crate::init_crypto_provider();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(3)
+            .enable_all()
+            .build()
+            .expect("failed to build tokio runtime");
+
+        let settings = AppSettings::load(&paths.app_settings_path);
+        let client = media_service::build_http_client();
+        let image_cache = ImageCache::new(paths.image_cache_dir.clone());
+        let drive_tokens = GoogleDriveTokens::load(&paths.google_drive_tokens_path);
+
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let (oauth_tx, oauth_rx) = mpsc::unbounded_channel();
+        let (saf_tx, saf_rx) = mpsc::unbounded_channel();
+        let (life_tx, lifecycle_rx) = mpsc::unbounded_channel();
+
+        if start_background_tasks {
+            android_bridge::register_oauth_redirect_channel(oauth_tx);
+            android_bridge::register_saf_channel(saf_tx);
+            android_bridge::register_lifecycle_channel(life_tx);
+        }
+
+        let mut app = Self {
+            rt,
+            paths,
+            settings,
+            db,
+            client,
+            image_cache,
+            event_tx,
+            event_rx,
+            oauth_rx,
+            saf_rx,
+            lifecycle_rx,
+            active_tab: ActiveTab::Discover,
+            trending_list_open: false,
+            background_enabled: start_background_tasks,
+            discover: DiscoverState::default(),
+            trending_list: TrendingListState::default(),
+            library_state: LibraryState::default(),
+            details: None,
+            status_sheet_item: None,
+            library_entries: Vec::new(),
+            continue_watching: Vec::new(),
+            status_index: LibraryStatusIndex::default(),
+            imdb_ratings_count: 0,
+            search_query: String::new(),
+            search_dirty_at: None,
+            search_dispatched_query: String::new(),
+            autocomplete_items: Vec::new(),
+            autocomplete_open: false,
+            drive_tokens,
+            pending_pkce: None,
+            is_syncing: false,
+            pending_sync_deadline: None,
+            toast: None,
+        };
+
+        app.reload_library_cache();
+
+        if let Some(cached) = media_service::load_cached_discover(
+            &app.db,
+            &app.settings,
+            MediaCategory::All,
+            MediaGenre::All,
+            1,
+        ) {
+            log::info!(
+                "[Discover] Loaded {} cached items from SQLite on startup",
+                cached.len()
+            );
+            app.discover.items = cached;
+        }
+
+        if start_background_tasks {
+            app.spawn_discover_fetch(
+                MediaCategory::All,
+                MediaGenre::All,
+                1,
+                false,
+                true,
+                egui_ctx.clone(),
+            );
+            app.refresh_because_watching_recommendations(egui_ctx.clone());
+            if imdb::needs_ratings_refresh(&app.db) {
+                app.spawn_imdb_refresh(egui_ctx.clone());
+            }
+            if app.drive_tokens.is_some() && app.settings.google_drive_auto_sync {
+                app.spawn_drive_sync(egui_ctx);
+            }
+        }
+
+        app
+    }
+
+    fn reload_library_cache(&mut self) {
+        self.library_entries = self.db.list_library().unwrap_or_default();
+        self.continue_watching = self.db.get_continue_watching().unwrap_or_default();
+        self.status_index = self.db.build_status_index().unwrap_or_default();
+        self.imdb_ratings_count = self.db.imdb_ratings_count().unwrap_or(0);
+        self.sync_because_watching_seed();
+    }
+
+    fn sync_because_watching_seed(&mut self) {
+        let found = self
+            .continue_watching
+            .iter()
+            .find_map(|e| MediaGenre::from_genres(&e.genres).map(|g| (e, g)));
+
+        if let Some((entry, genre)) = found {
+            let new_key = format!("{}:{}:{:?}", entry.tmdb_id, entry.imdb_id, genre);
+            if self.discover.because_watching_seed_key != new_key {
+                self.discover.because_watching_seed_key = new_key;
+                self.discover.because_watching_seed_title = entry.title.clone();
+                self.discover.because_watching_genre = Some(genre);
+                self.discover.because_watching_set = media_service::build_similar_genre_set(
+                    Vec::new(),
+                    self.discover.items.clone(),
+                    genre,
+                    &entry.imdb_id,
+                    entry.tmdb_id,
+                    &self.status_index,
+                    12,
+                );
+                self.discover.because_watching_loading = self.background_enabled;
+            }
+        } else {
+            self.discover.because_watching_seed_key.clear();
+            self.discover.because_watching_seed_title.clear();
+            self.discover.because_watching_genre = None;
+            self.discover.because_watching_set = crate::models::SimilarGenreSet::default();
+            self.discover.because_watching_loading = false;
+        }
+    }
+
+    fn refresh_because_watching_recommendations(&mut self, egui_ctx: Option<egui::Context>) {
+        self.sync_because_watching_seed();
+        let found = self
+            .continue_watching
+            .iter()
+            .find_map(|e| MediaGenre::from_genres(&e.genres).map(|g| (e.clone(), g)));
+        let Some((entry, genre)) = found else {
+            return;
+        };
+        if !self.background_enabled {
+            return;
+        }
+        self.discover.because_watching_loading = true;
+
+        let client = self.client.clone();
+        let db = self.db.clone();
+        let settings = self.settings.clone();
+        let status_index = self.status_index.clone();
+        let tx = self.event_tx.clone();
+
+        self.rt.spawn(async move {
+            match media_service::fetch_similar_by_genre(
+                &client,
+                &db,
+                &settings,
+                &status_index,
+                genre,
+                &entry.imdb_id,
+                entry.tmdb_id,
+                &entry.media_type,
+                12,
+            )
+            .await
+            {
+                Ok(set) => {
+                    let _ = tx.send(AppEvent::BecauseWatchingLoaded {
+                        seed_tmdb_id: entry.tmdb_id,
+                        seed_imdb_id: entry.imdb_id,
+                        seed_title: entry.title,
+                        genre,
+                        set,
+                    });
+                }
+                Err(err) => {
+                    log::warn!("[BecauseWatching] Failed to load recommendations: {err}");
+                }
+            }
+            if let Some(ctx) = egui_ctx {
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    fn show_toast(&mut self, message: impl Into<String>, is_error: bool) {
+        self.toast = Some(ToastBanner {
+            message: message.into(),
+            is_error,
+            expires_at: Instant::now() + Duration::from_secs(4),
+        });
+    }
+
+    fn schedule_debounced_sync(&mut self) {
+        if self.drive_tokens.is_some() && self.settings.google_drive_auto_sync {
+            self.pending_sync_deadline = Some(Instant::now() + Duration::from_millis(3500));
+        }
+    }
+
+    fn spawn_discover_fetch(
+        &mut self,
+        category: MediaCategory,
+        genre: MediaGenre,
+        page: u32,
+        append: bool,
+        force_refresh: bool,
+        egui_ctx: Option<egui::Context>,
+    ) {
+        self.discover.is_loading = true;
+        self.discover.error_message = None;
+        let client = self.client.clone();
+        let db = self.db.clone();
+        let settings = self.settings.clone();
+        let tx = self.event_tx.clone();
+
+        self.rt.spawn(async move {
+            let handle = tokio::spawn(async move {
+                media_service::fetch_discover_feed(
+                    &client,
+                    &db,
+                    &settings,
+                    category,
+                    genre,
+                    page,
+                    force_refresh,
+                )
+                .await
+            });
+
+            match handle.await {
+                Ok(Ok(items)) => {
+                    if items.is_empty() && !append {
+                        let msg =
+                            "No titles could be loaded from metadata sources.".to_string();
+                        log::warn!("[Discover] {msg}");
+                        let _ = tx.send(AppEvent::DiscoverError(msg));
+                    } else {
+                        log::info!(
+                            "[Discover] Loaded {} items (category={:?}, genre={:?}, page={page}, append={append})",
+                            items.len(),
+                            category,
+                            genre
+                        );
+                        let _ = tx.send(AppEvent::DiscoverLoaded {
+                            category,
+                            genre,
+                            page,
+                            items,
+                            append,
+                        });
+                    }
+                }
+                Ok(Err(error)) => {
+                    log::warn!("[Discover] Fetch failed: {error}");
+                    let _ = tx.send(AppEvent::DiscoverError(error));
+                }
+                Err(join_err) => {
+                    let msg = format!("Discover background task panicked: {join_err}");
+                    log::error!("[Discover] {msg}");
+                    let _ = tx.send(AppEvent::DiscoverError(msg));
+                }
+            }
+            if let Some(ctx) = egui_ctx {
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    fn spawn_search_fetch(&self, query: String, for_autocomplete: bool, egui_ctx: Option<egui::Context>) {
+        let client = self.client.clone();
+        let db = self.db.clone();
+        let settings = self.settings.clone();
+        let tx = self.event_tx.clone();
+
+        self.rt.spawn(async move {
+            let items = media_service::search_media(&client, &db, &settings, &query).await;
+            let ev = if for_autocomplete {
+                AppEvent::AutocompleteResults { query, items }
+            } else {
+                AppEvent::SearchResults { query, items }
+            };
+            let _ = tx.send(ev);
+            if let Some(ctx) = egui_ctx {
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    fn open_details_for(&mut self, item: MediaItem, egui_ctx: Option<egui::Context>) {
+        self.autocomplete_open = false;
+        let existing = self
+            .db
+            .get_entry(item.tmdb_id, &item.media_type)
+            .ok()
+            .flatten()
+            .or_else(|| {
+                if !item.imdb_id.is_empty() {
+                    self.db.get_entry_by_imdb(&item.imdb_id).ok().flatten()
+                } else {
+                    None
+                }
+            });
+        let fallback_providers =
+            media_service::build_fallback_providers(&item, &self.settings.streaming_region);
+        self.details = Some(DetailsState::open(
+            item.clone(),
+            existing,
+            fallback_providers,
+        ));
+
+        let client = self.client.clone();
+        let db = self.db.clone();
+        let settings = self.settings.clone();
+        let status_index = self.status_index.clone();
+        let tx = self.event_tx.clone();
+
+        self.rt.spawn(async move {
+            let (enriched, providers) =
+                media_service::fetch_full_details(&client, &db, &settings, &item).await;
+            let genre = MediaGenre::from_genres(&enriched.genres)
+                .or_else(|| MediaGenre::from_genres(&item.genres));
+            let enriched_tmdb_id = enriched.tmdb_id;
+            let enriched_imdb_id = enriched.imdb_id.clone();
+            let enriched_title = enriched.title.clone();
+            let enriched_media_type = enriched.media_type.clone();
+
+            let _ = tx.send(AppEvent::DetailsLoaded {
+                item: Box::new(enriched),
+                providers,
+            });
+            if let Some(ctx) = &egui_ctx {
+                ctx.request_repaint();
+            }
+
+            if let Some(g) = genre {
+                match media_service::fetch_similar_by_genre(
+                    &client,
+                    &db,
+                    &settings,
+                    &status_index,
+                    g,
+                    &enriched_imdb_id,
+                    enriched_tmdb_id,
+                    &enriched_media_type,
+                    12,
+                )
+                .await
+                {
+                    Ok(set) => {
+                        let _ = tx.send(AppEvent::DetailsSimilarLoaded {
+                            seed_tmdb_id: enriched_tmdb_id,
+                            seed_title: enriched_title,
+                            genre: g,
+                            items: set.all,
+                        });
+                    }
+                    Err(err) => {
+                        log::warn!("[DetailsSimilar] Failed to load similar titles: {err}");
+                    }
+                }
+                if let Some(ctx) = &egui_ctx {
+                    ctx.request_repaint();
+                }
+            }
+        });
+    }
+
+    fn spawn_imdb_refresh(&self, egui_ctx: Option<egui::Context>) {
+        let client = self.client.clone();
+        let db = self.db.clone();
+        let tx = self.event_tx.clone();
+        self.rt.spawn(async move {
+            // Yield briefly so startup Discover cache/queries never contend with bulk TSV import.
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            match imdb::refresh_imdb_ratings_dataset(&client, db).await {
+                Ok(row_count) => {
+                    let _ = tx.send(AppEvent::ImdbDatasetRefreshed { row_count });
+                    if let Some(ctx) = egui_ctx {
+                        ctx.request_repaint();
+                    }
+                }
+                Err(err) => {
+                    log::warn!("[IMDb Dataset] Background refresh skipped/failed: {err}");
+                }
+            }
+        });
+    }
+
+    fn spawn_drive_sync(&mut self, egui_ctx: Option<egui::Context>) {
+        if self.is_syncing || self.drive_tokens.is_none() {
+            return;
+        }
+        self.is_syncing = true;
+        self.pending_sync_deadline = None;
+
+        let client = self.client.clone();
+        let db = self.db.clone();
+        let tokens_path = self.paths.google_drive_tokens_path.clone();
+        let tx = self.event_tx.clone();
+
+        self.rt.spawn(async move {
+            let _ = tx.send(AppEvent::DriveSyncStarted);
+            match google_drive::sync_library_with_drive(&client, &db, &tokens_path).await {
+                Ok((summary, synced_at)) => {
+                    let _ = tx.send(AppEvent::DriveSyncCompleted { summary, synced_at });
+                }
+                Err(err) => {
+                    let _ = tx.send(AppEvent::DriveSyncFailed {
+                        error: err.to_string(),
+                    });
+                }
+            }
+            if let Some(ctx) = egui_ctx {
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    fn poll_async_channels(&mut self, ctx: &egui::Context) {
+        // 1. Background AppEvents
+        while let Ok(ev) = self.event_rx.try_recv() {
+            match ev {
+                AppEvent::DiscoverLoaded {
+                    category,
+                    genre,
+                    page,
+                    items,
+                    append,
+                } => {
+                    self.discover.is_loading = false;
+                    if category == self.discover.selected_category
+                        && genre == self.discover.selected_genre
+                    {
+                        self.discover.error_message = None;
+                        self.discover.page = page;
+                        if append {
+                            for item in items {
+                                if !self.discover.items.iter().any(|existing| {
+                                    existing.tmdb_id == item.tmdb_id
+                                        && existing.media_type == item.media_type
+                                }) {
+                                    self.discover.items.push(item);
+                                }
+                            }
+                        } else {
+                            self.discover.items = items;
+                            self.discover.last_auto_fetch_len = usize::MAX;
+                        }
+                        if self.discover.because_watching_genre.is_some()
+                            && self.discover.because_watching_set.all.is_empty()
+                        {
+                            self.discover.because_watching_seed_key.clear();
+                            self.sync_because_watching_seed();
+                        }
+                    }
+                }
+                AppEvent::DiscoverError(error) => {
+                    self.discover.is_loading = false;
+                    self.discover.error_message = Some(error.clone());
+                    let toast_msg = if self.discover.items.is_empty() {
+                        format!("Discover load failed: {error}")
+                    } else {
+                        format!("Refresh failed (showing cached titles): {error}")
+                    };
+                    self.show_toast(toast_msg, true);
+                }
+                AppEvent::BecauseWatchingLoaded {
+                    seed_tmdb_id,
+                    seed_imdb_id,
+                    seed_title,
+                    genre,
+                    set,
+                } => {
+                    let expected = format!("{seed_tmdb_id}:{seed_imdb_id}:{genre:?}");
+                    if self.discover.because_watching_seed_key == expected {
+                        self.discover.because_watching_seed_title = seed_title;
+                        self.discover.because_watching_genre = Some(genre);
+                        self.discover.because_watching_set = set;
+                        self.discover.because_watching_loading = false;
+                    }
+                }
+                AppEvent::DetailsSimilarLoaded {
+                    seed_tmdb_id,
+                    seed_title,
+                    genre,
+                    items,
+                } => {
+                    if let Some(det) = &mut self.details
+                        && (det.item.tmdb_id == seed_tmdb_id || det.item.title == seed_title)
+                    {
+                        det.primary_genre = Some(genre);
+                        det.similar_items = items;
+                        det.similar_loading = false;
+                    }
+                }
+                AppEvent::AutocompleteResults { query, items } => {
+                    if query == self.search_query.trim() {
+                        // Filter out Completed items and cap at 8 matches
+                        self.autocomplete_items = items
+                            .into_iter()
+                            .filter(|item| {
+                                !self.status_index.is_completed(
+                                    item.tmdb_id,
+                                    &item.media_type,
+                                    &item.imdb_id,
+                                )
+                            })
+                            .take(8)
+                            .collect();
+                        self.autocomplete_open = !self.autocomplete_items.is_empty();
+                    }
+                }
+                AppEvent::SearchResults { query, items } => {
+                    if !query.is_empty() {
+                        self.discover.items = items;
+                        self.discover.is_loading = false;
+                        self.details = None;
+                        self.active_tab = ActiveTab::Discover;
+                        self.autocomplete_open = false;
+                    }
+                }
+                AppEvent::DetailsLoaded { item, providers } => {
+                    if let Some(det) = &mut self.details
+                        && (det.item.tmdb_id == item.tmdb_id || det.item.title == item.title)
+                    {
+                        det.apply_enriched(*item, providers);
+                    }
+                }
+                AppEvent::DetailsFailed { error } => {
+                    if let Some(det) = &mut self.details {
+                        det.is_loading = false;
+                    }
+                    self.show_toast(error, true);
+                }
+                AppEvent::ImageDecoded {
+                    url,
+                    width,
+                    height,
+                    rgba,
+                } => {
+                    self.image_cache.insert_decoded(ctx, url, width, height, rgba);
+                }
+                AppEvent::ImageFailed { url } => {
+                    self.image_cache.mark_failed(&url);
+                }
+                AppEvent::OAuthCompleted { email } => {
+                    self.drive_tokens =
+                        GoogleDriveTokens::load(&self.paths.google_drive_tokens_path);
+                    self.show_toast(format!("Connected Google Drive ({email})"), false);
+                    self.spawn_drive_sync(Some(ctx.clone()));
+                }
+                AppEvent::OAuthFailed { error } => {
+                    self.show_toast(format!("Google Sign-In failed: {error}"), true);
+                }
+                AppEvent::DriveSyncStarted => {
+                    self.is_syncing = true;
+                }
+                AppEvent::DriveSyncCompleted { summary, synced_at } => {
+                    self.is_syncing = false;
+                    self.drive_tokens =
+                        GoogleDriveTokens::load(&self.paths.google_drive_tokens_path);
+                    self.reload_library_cache();
+                    self.show_toast(
+                        format!(
+                            "Drive synced (+{} / ~{} / -{}) at {}",
+                            summary.inserted, summary.updated, summary.deleted, synced_at
+                        ),
+                        false,
+                    );
+                }
+                AppEvent::DriveSyncFailed { error } => {
+                    self.is_syncing = false;
+                    self.show_toast(format!("Drive sync error: {error}"), true);
+                }
+                AppEvent::ImdbDatasetRefreshed { row_count } => {
+                    self.imdb_ratings_count = row_count;
+                    self.show_toast(
+                        format!("IMDb dataset updated ({row_count} ratings)"),
+                        false,
+                    );
+                }
+                AppEvent::Toast { message, is_error } => {
+                    self.show_toast(message, is_error);
+                }
+            }
+        }
+
+        // 2. Incoming Android OAuth Redirect URI
+        while let Ok(redirect_uri) = self.oauth_rx.try_recv() {
+            if let Some(session) = self.pending_pkce.take() {
+                match google_drive::parse_oauth_redirect(&redirect_uri, &session.state) {
+                    Ok(code) => {
+                        let client = self.client.clone();
+                        let tokens_path = self.paths.google_drive_tokens_path.clone();
+                        let tx = self.event_tx.clone();
+                        let ctx_clone = ctx.clone();
+                        self.rt.spawn(async move {
+                            match google_drive::exchange_code_for_tokens(
+                                &client,
+                                &session,
+                                &code,
+                                &tokens_path,
+                            )
+                            .await
+                            {
+                                Ok(tokens) => {
+                                    let _ = tx.send(AppEvent::OAuthCompleted {
+                                        email: tokens.account_email,
+                                    });
+                                }
+                                Err(err) => {
+                                    let _ = tx.send(AppEvent::OAuthFailed {
+                                        error: err.to_string(),
+                                    });
+                                }
+                            }
+                            ctx_clone.request_repaint();
+                        });
+                    }
+                    Err(err) => {
+                        self.show_toast(err.to_string(), true);
+                    }
+                }
+            }
+        }
+
+        // 3. Android SAF Export/Import results
+        while let Ok(saf_ev) = self.saf_rx.try_recv() {
+            match saf_ev {
+                SafBridgeEvent::ExportCompleted { success, message } => {
+                    self.show_toast(message, !success);
+                }
+                SafBridgeEvent::ImportCompleted {
+                    json_content,
+                    error,
+                } => {
+                    if let Some(raw) = json_content {
+                        match self.db.merge_remote_sync(&raw) {
+                            Ok(summary) => {
+                                self.reload_library_cache();
+                                self.schedule_debounced_sync();
+                                self.show_toast(
+                                    format!(
+                                        "Imported backup: +{} added, ~{} updated, -{} deleted",
+                                        summary.inserted, summary.updated, summary.deleted
+                                    ),
+                                    false,
+                                );
+                            }
+                            Err(err) => {
+                                self.show_toast(format!("Invalid backup JSON: {err}"), true);
+                            }
+                        }
+                    } else if let Some(err) = error {
+                        self.show_toast(err, true);
+                    }
+                }
+            }
+        }
+
+        // 4. Android Lifecycle Signals (MainEvent::Resume / Pause)
+        while let Ok(sig) = self.lifecycle_rx.try_recv() {
+            match sig {
+                LifecycleSignal::Resume => {
+                    if self.drive_tokens.is_some() && self.settings.google_drive_auto_sync {
+                        self.spawn_drive_sync(Some(ctx.clone()));
+                    }
+                }
+                LifecycleSignal::Pause => {
+                    if self.pending_sync_deadline.is_some()
+                        && self.drive_tokens.is_some()
+                        && self.settings.google_drive_auto_sync
+                    {
+                        self.spawn_drive_sync(Some(ctx.clone()));
+                    }
+                }
+            }
+        }
+
+        // 5. 300ms Debounced Global Search Autocomplete
+        if let Some(dirty_at) = self.search_dirty_at
+            && Instant::now() >= dirty_at + Duration::from_millis(300)
+        {
+            self.search_dirty_at = None;
+            let q = self.search_query.trim().to_string();
+            if q.len() >= 2 && q != self.search_dispatched_query {
+                self.search_dispatched_query = q.clone();
+                self.spawn_search_fetch(q, true, Some(ctx.clone()));
+            } else if q.len() < 2 {
+                self.autocomplete_items.clear();
+                self.autocomplete_open = false;
+            }
+        }
+
+        // 6. 3.5-Second Debounced Drive Sync Timer
+        if let Some(deadline) = self.pending_sync_deadline {
+            let now = Instant::now();
+            if now >= deadline {
+                self.spawn_drive_sync(Some(ctx.clone()));
+            } else {
+                ctx.request_repaint_after(deadline - now);
+            }
+        }
+
+        if let Some(toast) = &self.toast
+            && Instant::now() >= toast.expires_at
+        {
+            self.toast = None;
+        }
+    }
+
+    fn apply_status_change(&mut self, item: &MediaItem, status: WatchStatus, egui_ctx: Option<egui::Context>) {
+        let existing = self
+            .db
+            .get_entry(item.tmdb_id, &item.media_type)
+            .ok()
+            .flatten();
+        let mut entry = if let Some(mut e) = existing {
+            e.status = status;
+            if status == WatchStatus::Watching && e.current_episode == 0 {
+                e.current_episode = 1;
+            }
+            e.date_updated = crate::models::now_timestamp();
+            e
+        } else {
+            item.to_library_entry(status)
+        };
+
+        if let Err(err) = self.db.upsert_library_entry(&mut entry) {
+            self.show_toast(format!("Failed to save entry: {err}"), true);
+            return;
+        }
+        self.reload_library_cache();
+        self.refresh_because_watching_recommendations(egui_ctx);
+        self.schedule_debounced_sync();
+        self.show_toast(
+            format!("{} -> {}", entry.title, entry.status.as_str()),
+            false,
+        );
+    }
+
+    fn remove_entry(&mut self, tmdb_id: i64, media_type: &str) {
+        match self.db.remove_library_entry(tmdb_id, media_type) {
+            Ok(_) => {
+                self.reload_library_cache();
+                self.schedule_debounced_sync();
+                self.show_toast("Removed from library", false);
+            }
+            Err(err) => self.show_toast(format!("Remove failed: {err}"), true),
+        }
+    }
+
+    fn render_top_search_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) -> Rect {
+        let mut bar_rect = Rect::NOTHING;
+
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+
+            // Left: Gold film/vault vector icon + bold CineVault wordmark
+            let (logo_icon_rect, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
+            theme::paint_vault_logo_icon(ui.painter(), logo_icon_rect, theme::PRIMARY);
+            ui.label(
+                egui::RichText::new("CineVault")
+                    .color(theme::PRIMARY)
+                    .strong()
+                    .size(17.0),
+            );
+
+            // Center: Sleek dark pill-shaped search input (~33dp height)
+            let bell_w = 32.0;
+            let search_w = (ui.available_width() - bell_w - 8.0).max(110.0);
+            let (s_rect, _) = ui.allocate_exact_size(Vec2::new(search_w, 33.0), Sense::hover());
+            bar_rect = s_rect;
+            ui.painter()
+                .rect_filled(s_rect, CornerRadius::same(255), theme::BG_INPUT);
+            ui.painter().rect_stroke(
+                s_rect,
+                CornerRadius::same(255),
+                Stroke::new(1.0, theme::BORDER_SUBTLE),
+                egui::StrokeKind::Inside,
+            );
+
+            let inner_rect = s_rect.shrink2(Vec2::new(10.0, 4.0));
+            let mut search_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(inner_rect)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            search_ui.spacing_mut().item_spacing.x = 6.0;
+            let (mag_rect, _) =
+                search_ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+            theme::paint_search_icon(search_ui.painter(), mag_rect, theme::TEXT_MUTED);
+
+            let clear_reserve = if self.search_query.is_empty() { 4.0 } else { 24.0 };
+            let input_w = (inner_rect.width() - 20.0 - clear_reserve).max(60.0);
+            let resp = search_ui.add(
+                egui::TextEdit::singleline(&mut self.search_query)
+                    .hint_text("Search movies, series, anime...")
+                    .frame(egui::Frame::NONE)
+                    .font(egui::FontId::proportional(12.5))
+                    .desired_width(input_w),
+            );
+            if resp.changed() {
+                self.search_dirty_at = Some(Instant::now());
+                if self.search_query.trim().is_empty() {
+                    self.autocomplete_items.clear();
+                    self.autocomplete_open = false;
+                }
+            }
+            if resp.lost_focus()
+                && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                && !self.search_query.trim().is_empty()
+            {
+                self.spawn_search_fetch(
+                    self.search_query.trim().to_string(),
+                    false,
+                    Some(ctx.clone()),
+                );
+            }
+
+            if !self.search_query.is_empty() {
+                let (clr_rect, clr_resp) =
+                    search_ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
+                theme::paint_close_icon(
+                    search_ui.painter(),
+                    clr_rect,
+                    theme::TEXT_MUTED,
+                );
+                if clr_resp.clicked() {
+                    self.search_query.clear();
+                    self.search_dirty_at = None;
+                    self.search_dispatched_query.clear();
+                    self.autocomplete_items.clear();
+                    self.autocomplete_open = false;
+                }
+            }
+
+            // Right: Crisp outline notification bell icon (#E2E8F0)
+            let (bell_rect, bell_resp) =
+                ui.allocate_exact_size(Vec2::new(bell_w, 33.0), Sense::click());
+            let has_badge = self.discover.error_message.is_some()
+                || self.is_syncing
+                || !self.continue_watching.is_empty();
+            theme::paint_bell_icon(
+                ui.painter(),
+                Rect::from_center_size(bell_rect.center(), Vec2::splat(19.0)),
+                theme::TEXT_NAV_INACTIVE,
+                has_badge,
+            );
+            if bell_resp.clicked() {
+                let status_msg = if let Some(err) = &self.discover.error_message {
+                    format!("Metadata notice: {err}")
+                } else if self.is_syncing {
+                    "Google Drive sync is currently running...".to_string()
+                } else {
+                    format!(
+                        "{} titles cached | {} in Library | {} IMDb ratings",
+                        self.discover.items.len(),
+                        self.library_entries.len(),
+                        self.imdb_ratings_count
+                    )
+                };
+                self.show_toast(status_msg, self.discover.error_message.is_some());
+                ctx.request_repaint();
+            }
+        });
+
+        bar_rect
+    }
+
+    fn render_autocomplete_dropdown(&mut self, ctx: &egui::Context, anchor_rect: Rect) {
+        if !self.autocomplete_open || self.autocomplete_items.is_empty() {
+            return;
+        }
+        let width = anchor_rect.width().max(260.0);
+        let pos = Pos2::new(anchor_rect.min.x, anchor_rect.max.y + 6.0);
+        let mut clicked_item: Option<MediaItem> = None;
+
+        egui::Area::new(egui::Id::unique("search_autocomplete_dropdown"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(theme::BG_ELEVATED)
+                    .stroke(Stroke::new(1.0, theme::GOLD_BORDER_SUBTLE))
+                    .corner_radius(CornerRadius::same(14))
+                    .inner_margin(egui::Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.set_width((width - 16.0).max(220.0));
+                        for item in self.autocomplete_items.iter().take(8) {
+                            let row_resp = ui
+                                .horizontal(|ui| {
+                                    let (thumb_rect, _) = ui.allocate_exact_size(
+                                        Vec2::new(36.0, 52.0),
+                                        Sense::hover(),
+                                    );
+                                    let p = ui.painter_at(thumb_rect);
+                                    p.rect_filled(
+                                        thumb_rect,
+                                        CornerRadius::same(6),
+                                        theme::BG_CARD,
+                                    );
+                                    if let Some(tex) = self.image_cache.get_or_request(
+                                        &item.poster_path,
+                                        self.rt.handle(),
+                                        &self.client,
+                                        &self.event_tx,
+                                        ctx,
+                                    ) {
+                                        p.image(
+                                            tex,
+                                            thumb_rect,
+                                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                            Color32::WHITE,
+                                        );
+                                    }
+
+                                    ui.vertical(|ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(&item.title)
+                                                    .color(theme::TEXT_PRIMARY)
+                                                    .strong()
+                                                    .size(13.5),
+                                            )
+                                            .truncate(),
+                                        );
+                                        ui.horizontal(|ui| {
+                                            if !item.release_year.is_empty() {
+                                                ui.label(
+                                                    egui::RichText::new(&item.release_year)
+                                                        .color(theme::TEXT_MUTED)
+                                                        .size(11.5),
+                                                );
+                                            }
+                                            let cat = item.category();
+                                            let (cbg, cfg) = theme::category_badge_colors(cat);
+                                            theme::draw_badge(
+                                                ui,
+                                                cat.badge_label(),
+                                                cbg,
+                                                cbg,
+                                                cfg,
+                                                10.0,
+                                            );
+                                        });
+                                    });
+                                })
+                                .response
+                                .interact(Sense::click());
+
+                            if row_resp.clicked() {
+                                clicked_item = Some(item.clone());
+                            }
+                            ui.separator();
+                        }
+                    });
+            });
+
+        if let Some(item) = clicked_item {
+            self.open_details_for(item, Some(ctx.clone()));
+        }
+    }
+
+    fn render_bottom_nav(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, bottom_inset_dp: f32) {
+        let bottom_pad = 4 + bottom_inset_dp.round().clamp(0.0, 48.0) as i8;
+        let frame_resp = egui::Frame::NONE
+            .fill(theme::BG_WINDOW)
+            .inner_margin(egui::Margin {
+                left: 8,
+                right: 8,
+                top: 4,
+                bottom: bottom_pad,
+            })
+            .show(ui, |ui| {
+                ui.columns(3, |cols| {
+                    let tabs = [
+                        (ActiveTab::Discover, "Discover"),
+                        (ActiveTab::Library, "Library"),
+                        (ActiveTab::Settings, "Settings"),
+                    ];
+                    for (idx, (tab, label)) in tabs.into_iter().enumerate() {
+                        let active = self.active_tab == tab && self.details.is_none();
+                        let fg = if active {
+                            theme::PRIMARY
+                        } else {
+                            theme::TEXT_MUTED
+                        };
+                        let col_w = cols[idx].available_width().max(80.0);
+                        let (btn_rect, btn_resp) = cols[idx]
+                            .allocate_exact_size(Vec2::new(col_w, 48.0), Sense::click());
+
+                        let icon_rect = Rect::from_center_size(
+                            Pos2::new(btn_rect.center().x, btn_rect.min.y + 15.0),
+                            Vec2::splat(19.0),
+                        );
+                        match tab {
+                            ActiveTab::Discover => {
+                                theme::paint_discover_icon(cols[idx].painter(), icon_rect, fg, active);
+                            }
+                            ActiveTab::Library => {
+                                theme::paint_library_icon(cols[idx].painter(), icon_rect, fg, active);
+                            }
+                            ActiveTab::Settings => {
+                                theme::paint_settings_icon(cols[idx].painter(), icon_rect, fg, active);
+                            }
+                        }
+
+                        cols[idx].painter().text(
+                            Pos2::new(btn_rect.center().x, btn_rect.max.y - 10.0),
+                            egui::Align2::CENTER_CENTER,
+                            label,
+                            egui::FontId::proportional(10.5),
+                            fg,
+                        );
+
+                        if btn_resp.clicked() {
+                            self.details = None;
+                            if tab == ActiveTab::Discover && self.active_tab == ActiveTab::Discover {
+                                self.trending_list_open = false;
+                            } else if tab != ActiveTab::Discover {
+                                self.trending_list_open = false;
+                            }
+                            self.active_tab = tab;
+                            self.autocomplete_open = false;
+                            ctx.request_repaint();
+                        }
+                    }
+                });
+            });
+
+        // Subtle #232631 top border across the full bottom navigation bar
+        let rect = frame_resp.response.rect;
+        ui.painter().line_segment(
+            [Pos2::new(rect.min.x, rect.min.y), Pos2::new(rect.max.x, rect.min.y)],
+            Stroke::new(1.0, theme::BORDER_SUBTLE),
+        );
+    }
+}
+
+impl eframe::App for CineVaultApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_async_channels(ctx);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        let insets = android_bridge::safe_area_insets();
+        let ppp = ctx.pixels_per_point();
+        let top_pad = insets.top_dp(ppp);
+        let bottom_pad = insets.bottom_dp(ppp);
+
+        // Bottom Navigation Bar (Fixed at bottom of both Discover Home & Trending List views)
+        egui::Panel::bottom("mobile_bottom_nav")
+            .frame(egui::Frame::NONE)
+            .show(ui, |ui| {
+                self.render_bottom_nav(ui, &ctx, bottom_pad);
+            });
+
+        // Main Window Content
+        let mut search_bar_rect = Rect::NOTHING;
+        let show_home_top_bar = !(self.active_tab == ActiveTab::Discover
+            && self.trending_list_open
+            && self.details.is_none());
+
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::central_panel(ui.style())
+                    .fill(theme::BG_WINDOW)
+                    .inner_margin(egui::Margin {
+                        left: 14,
+                        right: 14,
+                        top: 6 + top_pad.round().clamp(0.0, 48.0) as i8,
+                        bottom: 4,
+                    }),
+            )
+            .show(ui, |ui| {
+                if show_home_top_bar {
+                    search_bar_rect = self.render_top_search_bar(ui, &ctx);
+                    ui.add_space(10.0);
+                }
+
+                // Optional toast notification banner
+                if let Some(toast) = &self.toast {
+                    let (bg, fg) = if toast.is_error {
+                        (Color32::from_rgb(56, 20, 24), theme::TEXT_DANGER)
+                    } else {
+                        (Color32::from_rgb(20, 48, 38), theme::TEXT_SUCCESS)
+                    };
+                    egui::Frame::NONE
+                        .fill(bg)
+                        .stroke(Stroke::new(1.0, fg))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(egui::Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(egui::RichText::new(&toast.message).color(fg).size(12.5));
+                        });
+                    ui.add_space(8.0);
+                }
+
+                egui::ScrollArea::vertical()
+                    .id_salt("main_scroll_area")
+                    .show(ui, |ui| {
+                        let rt_handle = self.rt.handle().clone();
+                        let client = self.client.clone();
+                        let tx = self.event_tx.clone();
+
+                        if let Some(det_state) = &mut self.details {
+                            if let Some(det_act) = render_details_view(
+                                ui,
+                                det_state,
+                                &self.status_index,
+                                &mut self.image_cache,
+                                &rt_handle,
+                                &client,
+                                &tx,
+                            ) {
+                                match det_act {
+                                    DetailsAction::Back => {
+                                        self.details = None;
+                                    }
+                                    DetailsAction::OpenDetails(next_item) => {
+                                        self.open_details_for(next_item, Some(ctx.clone()));
+                                    }
+                                    DetailsAction::SaveEntry(mut entry) => {
+                                        if let Err(err) = self.db.upsert_library_entry(&mut entry) {
+                                            self.show_toast(format!("Save failed: {err}"), true);
+                                        } else {
+                                            if let Some(d) = &mut self.details {
+                                                d.in_library = true;
+                                                d.draft = entry;
+                                            }
+                                            self.reload_library_cache();
+                                            self.refresh_because_watching_recommendations(Some(
+                                                ctx.clone(),
+                                            ));
+                                            self.schedule_debounced_sync();
+                                            self.show_toast("Saved to Library", false);
+                                        }
+                                    }
+                                    DetailsAction::RemoveEntry {
+                                        tmdb_id,
+                                        media_type,
+                                    } => {
+                                        self.remove_entry(tmdb_id, &media_type);
+                                        self.details = None;
+                                    }
+                                }
+                            }
+                            return;
+                        }
+
+                        match self.active_tab {
+                            ActiveTab::Discover if self.trending_list_open => {
+                                if let Some(act) = render_trending_list_view(
+                                    ui,
+                                    &mut self.discover,
+                                    &mut self.trending_list,
+                                    &self.status_index,
+                                    &mut self.image_cache,
+                                    &rt_handle,
+                                    &client,
+                                    &tx,
+                                ) {
+                                    match act {
+                                        TrendingListAction::Back => {
+                                            self.trending_list_open = false;
+                                            ctx.request_repaint();
+                                        }
+                                        TrendingListAction::SwitchCategory(cat, genre) => {
+                                            self.discover.items =
+                                                media_service::load_cached_discover(
+                                                    &self.db,
+                                                    &self.settings,
+                                                    cat,
+                                                    genre,
+                                                    1,
+                                                )
+                                                .unwrap_or_default();
+                                            self.discover.error_message = None;
+                                            self.discover.page = 1;
+                                            self.spawn_discover_fetch(
+                                                cat,
+                                                genre,
+                                                1,
+                                                false,
+                                                false,
+                                                Some(ctx.clone()),
+                                            );
+                                        }
+                                        TrendingListAction::Retry => {
+                                            self.discover.error_message = None;
+                                            self.discover.page = 1;
+                                            self.spawn_discover_fetch(
+                                                self.discover.selected_category,
+                                                self.discover.selected_genre,
+                                                1,
+                                                false,
+                                                true,
+                                                Some(ctx.clone()),
+                                            );
+                                        }
+                                        TrendingListAction::LoadNextPage => {
+                                            let next_page = self.discover.page + 1;
+                                            self.spawn_discover_fetch(
+                                                self.discover.selected_category,
+                                                self.discover.selected_genre,
+                                                next_page,
+                                                true,
+                                                false,
+                                                Some(ctx.clone()),
+                                            );
+                                        }
+                                        TrendingListAction::OpenDetails(item) => {
+                                            self.open_details_for(item, Some(ctx.clone()));
+                                        }
+                                        TrendingListAction::OpenStatusSheet(item) => {
+                                            self.status_sheet_item = Some(item);
+                                        }
+                                        TrendingListAction::QuickAddWatchLater(item) => {
+                                            self.apply_status_change(
+                                                &item,
+                                                WatchStatus::WatchLater,
+                                                Some(ctx.clone()),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            ActiveTab::Discover => {
+                                if let Some(act) = render_discover_view(
+                                    ui,
+                                    &mut self.discover,
+                                    &self.continue_watching,
+                                    &self.status_index,
+                                    &mut self.image_cache,
+                                    &rt_handle,
+                                    &client,
+                                    &tx,
+                                ) {
+                                    match act {
+                                        DiscoverAction::SwitchFilter(cat, genre) => {
+                                            self.discover.items =
+                                                media_service::load_cached_discover(
+                                                    &self.db,
+                                                    &self.settings,
+                                                    cat,
+                                                    genre,
+                                                    1,
+                                                )
+                                                .unwrap_or_default();
+                                            self.discover.error_message = None;
+                                            self.discover.page = 1;
+                                            self.spawn_discover_fetch(
+                                                cat,
+                                                genre,
+                                                1,
+                                                false,
+                                                false,
+                                                Some(ctx.clone()),
+                                            );
+                                        }
+                                        DiscoverAction::Retry => {
+                                            self.discover.error_message = None;
+                                            self.discover.page = 1;
+                                            self.spawn_discover_fetch(
+                                                self.discover.selected_category,
+                                                self.discover.selected_genre,
+                                                1,
+                                                false,
+                                                true,
+                                                Some(ctx.clone()),
+                                            );
+                                        }
+                                        DiscoverAction::LoadNextPage => {
+                                            let next_page = self.discover.page + 1;
+                                            self.spawn_discover_fetch(
+                                                self.discover.selected_category,
+                                                self.discover.selected_genre,
+                                                next_page,
+                                                true,
+                                                false,
+                                                Some(ctx.clone()),
+                                            );
+                                        }
+                                        DiscoverAction::OpenTrendingList => {
+                                            self.trending_list_open = true;
+                                            ctx.request_repaint();
+                                        }
+                                        DiscoverAction::OpenGenreDiscover(genre) => {
+                                            self.discover.selected_tab = DiscoverCategoryTab::All;
+                                            self.discover.selected_category = MediaCategory::All;
+                                            self.discover.selected_genre = genre;
+                                            self.discover.hero_index = 0;
+                                            self.discover.error_message = None;
+                                            self.discover.page = 1;
+                                            self.discover.items =
+                                                media_service::load_cached_discover(
+                                                    &self.db,
+                                                    &self.settings,
+                                                    MediaCategory::All,
+                                                    genre,
+                                                    1,
+                                                )
+                                                .unwrap_or_default();
+                                            self.trending_list_open = true;
+                                            self.spawn_discover_fetch(
+                                                MediaCategory::All,
+                                                genre,
+                                                1,
+                                                false,
+                                                false,
+                                                Some(ctx.clone()),
+                                            );
+                                        }
+                                        DiscoverAction::OpenDetails(item) => {
+                                            self.open_details_for(item, Some(ctx.clone()));
+                                        }
+                                        DiscoverAction::OpenStatusSheet(item) => {
+                                            self.status_sheet_item = Some(item);
+                                        }
+                                        DiscoverAction::QuickAddWatchLater(item) => {
+                                            self.apply_status_change(
+                                                &item,
+                                                WatchStatus::WatchLater,
+                                                Some(ctx.clone()),
+                                            );
+                                        }
+                                        DiscoverAction::IncrementEpisode(entry) => {
+                                            if self
+                                                .db
+                                                .increment_episode(
+                                                    entry.tmdb_id,
+                                                    &entry.media_type,
+                                                )
+                                                .is_ok()
+                                            {
+                                                self.reload_library_cache();
+                                                self.schedule_debounced_sync();
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            ActiveTab::Library => {
+                                if let Some(act) = render_library_view(
+                                    ui,
+                                    &mut self.library_state,
+                                    &self.library_entries,
+                                    &self.status_index,
+                                    &mut self.image_cache,
+                                    &rt_handle,
+                                    &client,
+                                    &tx,
+                                ) {
+                                    match act {
+                                        LibraryAction::OpenDetails(item) => {
+                                            self.open_details_for(item, Some(ctx.clone()));
+                                        }
+                                        LibraryAction::OpenStatusSheet(item) => {
+                                            self.status_sheet_item = Some(item);
+                                        }
+                                        LibraryAction::GoToDiscover => {
+                                            self.active_tab = ActiveTab::Discover;
+                                        }
+                                    }
+                                }
+                            }
+                            ActiveTab::Settings => {
+                                if let Some(act) = render_settings_view(
+                                    ui,
+                                    &mut self.settings,
+                                    self.drive_tokens.as_ref(),
+                                    self.is_syncing,
+                                    self.imdb_ratings_count,
+                                ) {
+                                    match act {
+                                        SettingsAction::ConnectGoogleDrive => {
+                                            let session = google_drive::create_pkce_session(
+                                                &self.settings.google_client_id,
+                                            );
+                                            let auth_url =
+                                                google_drive::build_oauth_authorize_url(&session);
+                                            self.pending_pkce = Some(session);
+                                            if !android_bridge::open_custom_tab(&auth_url) {
+                                                self.show_toast(
+                                                    "Could not launch Chrome Custom Tab",
+                                                    true,
+                                                );
+                                            }
+                                        }
+                                        SettingsAction::DisconnectGoogleDrive => {
+                                            let _ = GoogleDriveTokens::clear(
+                                                &self.paths.google_drive_tokens_path,
+                                            );
+                                            self.drive_tokens = None;
+                                            self.pending_sync_deadline = None;
+                                            self.show_toast("Google Drive disconnected", false);
+                                        }
+                                        SettingsAction::SyncNow => {
+                                            self.spawn_drive_sync(Some(ctx.clone()));
+                                        }
+                                        SettingsAction::ExportJsonSaf => {
+                                            match self.db.export_v2_json_string() {
+                                                Ok(json) => {
+                                                    if let Err(err) =
+                                                        android_bridge::launch_saf_export(
+                                                            "cinevault_backup.json",
+                                                            &json,
+                                                        )
+                                                    {
+                                                        self.show_toast(err, true);
+                                                    }
+                                                }
+                                                Err(err) => {
+                                                    self.show_toast(err.to_string(), true);
+                                                }
+                                            }
+                                        }
+                                        SettingsAction::ImportJsonSaf => {
+                                            if let Err(err) = android_bridge::launch_saf_import() {
+                                                self.show_toast(err, true);
+                                            }
+                                        }
+                                        SettingsAction::RefreshImdbDataset => {
+                                            self.spawn_imdb_refresh(Some(ctx.clone()));
+                                            self.show_toast(
+                                                "Refreshing IMDb ratings dataset in background...",
+                                                false,
+                                            );
+                                        }
+                                        SettingsAction::SaveSettings => {
+                                            if let Err(err) =
+                                                self.settings.save(&self.paths.app_settings_path)
+                                            {
+                                                self.show_toast(
+                                                    format!("Settings save error: {err}"),
+                                                    true,
+                                                );
+                                            } else {
+                                                self.show_toast("Settings saved", false);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    });
+            });
+
+        // Floating 8-item autocomplete dropdown
+        self.render_autocomplete_dropdown(&ctx, search_bar_rect);
+
+        // Touch-friendly 5-status bottom sheet popup
+        if let Some(sheet_item) = self.status_sheet_item.clone() {
+            let current = self.status_index.status_for(
+                sheet_item.tmdb_id,
+                &sheet_item.media_type,
+                &sheet_item.imdb_id,
+            );
+            if let Some(sheet_act) = render_status_bottom_sheet(&ctx, &sheet_item, current) {
+                match sheet_act {
+                    StatusSheetAction::SetStatus(item, status) => {
+                        self.apply_status_change(&item, status, Some(ctx.clone()));
+                        self.status_sheet_item = None;
+                    }
+                    StatusSheetAction::Remove(item) => {
+                        self.remove_entry(item.tmdb_id, &item.media_type);
+                        self.status_sheet_item = None;
+                    }
+                    StatusSheetAction::Close => {
+                        self.status_sheet_item = None;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::WatchStatus;
+
+    #[test]
+    fn headless_egui_renders_discover_library_details_and_settings() {
+        let dir = std::env::temp_dir().join("cinevault_ui_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = AppPaths::from_base_dir(&dir);
+        paths.ensure_dirs().unwrap();
+        let db = Database::open_in_memory().unwrap();
+
+        let mut entry = LibraryEntry {
+            tmdb_id: 42,
+            media_type: "tv".into(),
+            title: "Severance".into(),
+            status: WatchStatus::Watching,
+            current_season: 1,
+            current_episode: 4,
+            paused_at_seconds: 615,
+            total_seasons: 2,
+            season_episode_counts: vec![9, 10],
+            date_added: "2026-10-01T00:00:00Z".into(),
+            date_updated: "2026-10-02T00:00:00Z".into(),
+            ..Default::default()
+        };
+        db.upsert_library_entry(&mut entry).unwrap();
+
+        let ctx = egui::Context::default();
+        theme::apply_noir_gold_theme(&ctx);
+        let mut app = CineVaultApp::with_parts(paths, db, Some(ctx.clone()), false);
+        app.discover.items = vec![entry.to_media_item()];
+
+        let raw_input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(412.0, 915.0))),
+            ..Default::default()
+        };
+
+        // Pass 1: Discover
+        let mut out = ctx.run_ui(raw_input.clone(), |ui| {
+            let _ = render_discover_view(
+                ui,
+                &mut app.discover,
+                &app.continue_watching,
+                &app.status_index,
+                &mut app.image_cache,
+                app.rt.handle(),
+                &app.client,
+                &app.event_tx,
+            );
+        });
+        out.textures_delta.clear();
+
+        // Pass 2: Library
+        let mut out = ctx.run_ui(raw_input.clone(), |ui| {
+            let _ = render_library_view(
+                ui,
+                &mut app.library_state,
+                &app.library_entries,
+                &app.status_index,
+                &mut app.image_cache,
+                app.rt.handle(),
+                &app.client,
+                &app.event_tx,
+            );
+        });
+        out.textures_delta.clear();
+
+        // Pass 3: Details + Status Bottom Sheet
+        app.open_details_for(entry.to_media_item(), None);
+        let mut out = ctx.run_ui(raw_input.clone(), |ui| {
+            if let Some(det) = &mut app.details {
+                let _ = render_details_view(
+                    ui,
+                    det,
+                    &app.status_index,
+                    &mut app.image_cache,
+                    app.rt.handle(),
+                    &app.client,
+                    &app.event_tx,
+                );
+            }
+            let _ = render_status_bottom_sheet(
+                ui.ctx(),
+                &entry.to_media_item(),
+                Some(WatchStatus::Watching),
+            );
+        });
+        out.textures_delta.clear();
+
+        // Pass 4: Settings + Top Bar + Bottom Nav
+        let mut out = ctx.run_ui(raw_input.clone(), |ui| {
+            let _ = app.render_top_search_bar(ui, &ctx);
+            let _ = render_settings_view(
+                ui,
+                &mut app.settings,
+                app.drive_tokens.as_ref(),
+                app.is_syncing,
+                app.imdb_ratings_count,
+            );
+            app.render_bottom_nav(ui, &ctx, 0.0);
+        });
+        out.textures_delta.clear();
+
+        // Pass 5: Screen 2 Trending & Popular List View + Discover error fallback UI
+        let mut out = ctx.run_ui(raw_input.clone(), |ui| {
+            let _ = render_trending_list_view(
+                ui,
+                &mut app.discover,
+                &mut app.trending_list,
+                &app.status_index,
+                &mut app.image_cache,
+                app.rt.handle(),
+                &app.client,
+                &app.event_tx,
+            );
+        });
+        out.textures_delta.clear();
+
+        app.discover.items.clear();
+        app.discover.is_loading = false;
+        app.discover.error_message = Some("Test network error".into());
+        let mut out = ctx.run_ui(raw_input, |ui| {
+            let _ = render_discover_view(
+                ui,
+                &mut app.discover,
+                &app.continue_watching,
+                &app.status_index,
+                &mut app.image_cache,
+                app.rt.handle(),
+                &app.client,
+                &app.event_tx,
+            );
+        });
+        out.textures_delta.clear();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discover_loads_cached_items_from_sqlite_immediately() {
+        let dir = std::env::temp_dir().join("cinevault_discover_cache_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = AppPaths::from_base_dir(&dir);
+        paths.ensure_dirs().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let settings = AppSettings::default();
+
+        let cached_item = MediaItem {
+            tmdb_id: 10015239678,
+            media_type: "movie".into(),
+            title: "Dune: Part Two".into(),
+            imdb_id: "tt15239678".into(),
+            ..Default::default()
+        };
+        let key = media_service::discover_cache_key(
+            &settings,
+            MediaCategory::All,
+            MediaGenre::All,
+            1,
+        );
+        db.set_discover_cache(&key, &serde_json::to_string(&vec![cached_item]).unwrap())
+            .unwrap();
+
+        let app = CineVaultApp::with_parts(paths, db, None, false);
+        assert_eq!(app.discover.items.len(), 1);
+        assert_eq!(app.discover.items[0].title, "Dune: Part Two");
+        assert!(!app.discover.is_loading);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
