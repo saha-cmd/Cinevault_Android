@@ -1,6 +1,7 @@
 # Secrets, API Keys, OAuth & Signing
 .env
 *.env
+client_secrets*
 client_secrets.json
 *client_secret*.json
 credentials.json
@@ -12,6 +13,7 @@ tokens/
 *.token
 app_settings.json
 keystore.properties
+android/keystore.properties
 android/local.properties
 *.jks
 *.keystore
@@ -33,7 +35,9 @@ cinevault.db
 cinevault.db-wal
 cinevault.db-shm
 *.db
+*.db*
 *.sqlite
+*.sqlite*
 *.sqlite3
 cinevault_library.json
 

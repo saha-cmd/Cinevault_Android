@@ -16,7 +16,11 @@ use crate::models::{
 use crate::tmdb;
 
 const DISCOVER_CACHE_TTL_SECS: i64 = 30 * 60;
-const USER_AGENT: &str = "CineVault-Android/0.1 (Android; https://cinevault.app)";
+const USER_AGENT: &str = concat!(
+    "CineVault-Android/",
+    env!("CARGO_PKG_VERSION"),
+    " (Android; https://cinevault.app)"
+);
 
 /// Build a shared `reqwest::Client` configured with `rustls` (`ring` + `webpki-roots`),
 /// explicit mobile timeouts, and a valid `User-Agent` header.

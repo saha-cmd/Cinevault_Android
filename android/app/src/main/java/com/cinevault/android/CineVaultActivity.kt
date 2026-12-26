@@ -5,17 +5,21 @@ import android.app.NativeActivity
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.net.Uri
-import android.os.Build
 import android.os.Bundle
-import android.view.WindowInsets
+import android.os.Looper
+import android.util.Log
 import androidx.browser.customtabs.CustomTabsIntent
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 class CineVaultActivity : NativeActivity() {
 
     companion object {
+        private const val TAG = "CineVault"
         private const val REQ_EXPORT_JSON = 4101
         private const val REQ_IMPORT_JSON = 4102
 
@@ -79,31 +83,69 @@ class CineVaultActivity : NativeActivity() {
         return intArrayOf(bars.top, bars.right, bars.bottom, bars.left)
     }
 
-    @Suppress("unused")
-    fun openExternalUrl(url: String): Boolean {
+    private fun runOnUiThreadBlocking(block: () -> Boolean): Boolean {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            return block()
+        }
+        val result = AtomicBoolean(false)
+        val latch = CountDownLatch(1)
+        runOnUiThread {
+            try {
+                result.set(block())
+            } catch (e: Exception) {
+                Log.e(TAG, "UI thread action failed", e)
+            } finally {
+                latch.countDown()
+            }
+        }
+        return try {
+            if (!latch.await(2, TimeUnit.SECONDS)) {
+                Log.e(TAG, "Timed out waiting for UI thread action")
+                false
+            } else {
+                result.get()
+            }
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            Log.e(TAG, "Interrupted waiting for UI thread action", e)
+            false
+        }
+    }
+
+    private fun openExternalUrlDirect(url: String): Boolean {
         return try {
             val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             startActivity(intent)
             true
-        } catch (_: ActivityNotFoundException) {
+        } catch (e: ActivityNotFoundException) {
+            Log.e(TAG, "No activity found to open URL: $url", e)
             false
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to open external URL: $url", e)
             false
         }
     }
 
     @Suppress("unused")
+    fun openExternalUrl(url: String): Boolean {
+        return runOnUiThreadBlocking { openExternalUrlDirect(url) }
+    }
+
+    @Suppress("unused")
     fun openCustomTab(url: String): Boolean {
-        return try {
-            val customTabsIntent = CustomTabsIntent.Builder()
-                .setShowTitle(true)
-                .build()
-            customTabsIntent.launchUrl(this, Uri.parse(url))
-            true
-        } catch (_: Exception) {
-            openExternalUrl(url)
+        return runOnUiThreadBlocking {
+            try {
+                val customTabsIntent = CustomTabsIntent.Builder()
+                    .setShowTitle(true)
+                    .build()
+                customTabsIntent.launchUrl(this, Uri.parse(url))
+                true
+            } catch (e: Exception) {
+                Log.e(TAG, "CustomTabs launch failed for $url; falling back to ACTION_VIEW", e)
+                openExternalUrlDirect(url)
+            }
         }
     }
 

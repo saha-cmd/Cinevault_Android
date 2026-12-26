@@ -316,7 +316,7 @@ mod android_jni {
     }
 
     pub fn call_open_external_url(url: &str) -> bool {
-        with_activity(|env, activity| {
+        match with_activity(|env, activity| {
             let j_url = env.new_string(url)?;
             let res = env
                 .call_method(
@@ -327,12 +327,21 @@ mod android_jni {
                 )?
                 .z()?;
             Ok(res)
-        })
-        .unwrap_or(false)
+        }) {
+            Some(true) => true,
+            Some(false) => {
+                log::warn!("openExternalUrl returned false for {url}");
+                false
+            }
+            None => {
+                log::error!("JNI call openExternalUrl failed for {url}");
+                false
+            }
+        }
     }
 
     pub fn call_open_custom_tab(url: &str) -> bool {
-        with_activity(|env, activity| {
+        match with_activity(|env, activity| {
             let j_url = env.new_string(url)?;
             let res = env
                 .call_method(
@@ -343,8 +352,17 @@ mod android_jni {
                 )?
                 .z()?;
             Ok(res)
-        })
-        .unwrap_or(false)
+        }) {
+            Some(true) => true,
+            Some(false) => {
+                log::warn!("openCustomTab returned false for {url}");
+                false
+            }
+            None => {
+                log::error!("JNI call openCustomTab failed for {url}");
+                false
+            }
+        }
     }
 
     pub fn call_launch_export_document(suggested_name: &str, json_content: &str) -> Result<(), String> {
@@ -376,9 +394,15 @@ mod android_jni {
         _class: JClass<'_>,
         redirect_uri: JString<'_>,
     ) {
-        if let Ok(uri) = env.get_string(&redirect_uri) {
-            let uri_str: String = uri.into();
-            push_oauth_redirect_uri(uri_str);
+        match env.get_string(&redirect_uri) {
+            Ok(uri) => {
+                let uri_str: String = uri.into();
+                push_oauth_redirect_uri(uri_str);
+            }
+            Err(err) => {
+                log::error!("Failed to read OAuth redirect URI via JNI: {err}");
+                let _ = env.exception_clear();
+            }
         }
     }
 

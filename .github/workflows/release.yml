@@ -1,0 +1,222 @@
+name: Release Android APK
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to publish (e.g. v0.1.0; defaults to v<Cargo.toml version>)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build, Sign & Publish APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate release tag matches Cargo.toml and build.gradle.kts
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          CARGO_VERSION="$(sed -nE 's/^version\s*=\s*"([^"]+)".*/\1/p' Cargo.toml | head -n1)"
+          GRADLE_VERSION="$(sed -nE 's/.*versionName\s*=\s*"([^"]+)".*/\1/p' android/app/build.gradle.kts | head -n1)"
+          if [[ -z "$CARGO_VERSION" || -z "$GRADLE_VERSION" ]]; then
+            echo "::error::Failed to parse version from Cargo.toml ('$CARGO_VERSION') or android/app/build.gradle.kts ('$GRADLE_VERSION')."
+            exit 1
+          fi
+
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            INPUT_TAG="${{ inputs.tag }}"
+            if [[ -n "$INPUT_TAG" ]]; then
+              RELEASE_TAG="$INPUT_TAG"
+            else
+              RELEASE_TAG="v${CARGO_VERSION}"
+            fi
+          else
+            RELEASE_TAG="${GITHUB_REF_NAME}"
+          fi
+
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Release tag '$RELEASE_TAG' does not match required semver format vX.Y.Z."
+            exit 1
+          fi
+
+          if [[ "$RELEASE_TAG" != "v${CARGO_VERSION}" ]]; then
+            echo "::error::Tag '$RELEASE_TAG' does not match Cargo.toml version 'v${CARGO_VERSION}'."
+            exit 1
+          fi
+
+          if [[ "$RELEASE_TAG" != "v${GRADLE_VERSION}" ]]; then
+            echo "::error::Tag '$RELEASE_TAG' does not match android/app/build.gradle.kts versionName 'v${GRADLE_VERSION}'."
+            exit 1
+          fi
+
+          echo "RELEASE_TAG=${RELEASE_TAG}" >> "$GITHUB_ENV"
+          echo "Validated release tag ${RELEASE_TAG} (Cargo.toml=${CARGO_VERSION}, build.gradle.kts=${GRADLE_VERSION})."
+
+      - name: Validate required signing secrets
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          MISSING=()
+          [[ -z "$ANDROID_KEYSTORE_BASE64" ]] && MISSING+=("ANDROID_KEYSTORE_BASE64")
+          [[ -z "$ANDROID_KEYSTORE_PASSWORD" ]] && MISSING+=("ANDROID_KEYSTORE_PASSWORD")
+          [[ -z "$ANDROID_KEY_ALIAS" ]] && MISSING+=("ANDROID_KEY_ALIAS")
+          [[ -z "$ANDROID_KEY_PASSWORD" ]] && MISSING+=("ANDROID_KEY_PASSWORD")
+          if [[ ${#MISSING[@]} -gt 0 ]]; then
+            echo "::error::Missing required GitHub Actions secrets: ${MISSING[*]}"
+            exit 1
+          fi
+          echo "All required Android signing secrets are configured."
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Android SDK and install NDK 27.0.12077973
+        uses: android-actions/setup-android@v3
+
+      - name: Install NDK, Build-Tools & Platform 35
+        shell: bash
+        run: |
+          set -euo pipefail
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "ndk;27.0.12077973" "build-tools;35.0.0" "platforms;android-35"
+          NDK_PATH="${ANDROID_HOME}/ndk/27.0.12077973"
+          if [[ ! -d "$NDK_PATH" ]]; then
+            echo "::error::NDK not found at $NDK_PATH"
+            exit 1
+          fi
+          echo "ANDROID_NDK_HOME=${NDK_PATH}" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=${NDK_PATH}" >> "$GITHUB_ENV"
+
+      - name: Setup Rust stable with aarch64-linux-android target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@cargo-ndk
+
+      - name: Run host unit tests
+        run: cargo test
+
+      - name: Build Android arm64-v8a release library (16 KB page-size aligned)
+        shell: bash
+        run: |
+          set -euo pipefail
+          RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384" \
+            cargo ndk -t arm64-v8a --platform 26 -o android/app/src/main/jniLibs build --release
+          ls -lh android/app/src/main/jniLibs/arm64-v8a/libcinevault_android.so
+
+      - name: Decode release keystore
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          KEYSTORE_PATH="${RUNNER_TEMP}/release.jks"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '\r\n' | base64 --decode > "$KEYSTORE_PATH"
+          if [[ ! -s "$KEYSTORE_PATH" ]]; then
+            echo "::error::Decoded keystore at $KEYSTORE_PATH is empty."
+            exit 1
+          fi
+
+      - name: Check for Gradle wrapper
+        id: check_gradlew
+        shell: bash
+        run: |
+          if [[ -f android/gradlew ]]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup Gradle (fallback when wrapper is absent)
+        if: steps.check_gradlew.outputs.exists != 'true'
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Build signed release APK
+        shell: bash
+        env:
+          KEYSTORE_FILE: ${{ runner.temp }}/release.jks
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -f android/gradlew ]]; then
+            chmod +x android/gradlew
+            (cd android && ./gradlew assembleRelease --no-daemon)
+          else
+            gradle -p android assembleRelease --no-daemon
+          fi
+
+      - name: Verify APK signature and package release artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK_PATH="android/app/build/outputs/apk/release/app-release.apk"
+          UNSIGNED_PATH="android/app/build/outputs/apk/release/app-release-unsigned.apk"
+          if [[ ! -f "$APK_PATH" ]]; then
+            if [[ -f "$UNSIGNED_PATH" ]]; then
+              echo "::error::Only unsigned APK was produced ($UNSIGNED_PATH). Verify signing configuration and secrets."
+            else
+              echo "::error::Signed release APK not found at $APK_PATH."
+            fi
+            ls -la android/app/build/outputs/apk/release/ || true
+            exit 1
+          fi
+
+          APKSIGNER="$(find "${ANDROID_HOME}/build-tools" -name apksigner | sort -V | tail -n1)"
+          if [[ -z "$APKSIGNER" || ! -x "$APKSIGNER" ]]; then
+            echo "::error::apksigner not found under ${ANDROID_HOME}/build-tools."
+            exit 1
+          fi
+          "$APKSIGNER" verify --verbose "$APK_PATH"
+
+          mkdir -p dist
+          OUT_APK="dist/CineVault-Android-${RELEASE_TAG}-arm64-v8a.apk"
+          cp "$APK_PATH" "$OUT_APK"
+          (cd dist && sha256sum "CineVault-Android-${RELEASE_TAG}-arm64-v8a.apk" > "CineVault-Android-${RELEASE_TAG}-arm64-v8a.apk.sha256")
+          ls -lh dist/
+
+      - name: Clean up decoded keystore
+        if: always()
+        shell: bash
+        run: rm -f "${RUNNER_TEMP}/release.jks"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: CineVault Android ${{ env.RELEASE_TAG }}
+          generate_release_notes: true
+          body: |
+            ### Installation Notes
+            - **Architecture / OS:** `arm64-v8a` APK for **Android 8.0+ (API 26+)**.
+            - **Upgrading from a debug build:** Debug and release APKs use different signing keys. Please export your library backup (`Settings -> Export Backup`) and uninstall the debug app before installing this signed release APK.
+            - Verify integrity using the attached `.sha256` checksum file.
+          files: dist/*
