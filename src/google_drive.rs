@@ -10,7 +10,7 @@ use crate::db::{Database, DbError};
 use crate::models::{SyncMergeSummary, now_timestamp};
 
 pub const DEFAULT_ANDROID_CLIENT_ID: &str =
-    "YOUR_ANDROID_CLIENT_ID_PREFIX.apps.googleusercontent.com";
+    "880348211637-ngkng2luo334ps4f90k93klrdn8sd1tq.apps.googleusercontent.com";
 pub const DRIVE_FILE_SCOPE: &str = "https://www.googleapis.com/auth/drive.file";
 pub const DRIVE_FOLDER_NAME: &str = "CineVault";
 pub const DRIVE_SYNC_FILENAME: &str = "cinevault_library.json";
@@ -237,6 +237,16 @@ pub fn url_decode_component(input: &str) -> String {
 
 /// Build the Google OAuth 2.0 authorization URL for Chrome Custom Tabs.
 pub fn build_oauth_authorize_url(session: &PkceSession) -> String {
+    log::info!(
+        "[OAuth] Building authorize URL (client_id={}, redirect_uri={})",
+        session.client_id,
+        session.redirect_uri
+    );
+    if session.client_id.contains("YOUR_ANDROID_CLIENT_ID_PREFIX") {
+        log::warn!(
+            "[OAuth] client_id is still using placeholder YOUR_ANDROID_CLIENT_ID_PREFIX; Google OAuth will return HTTP 400 until replaced"
+        );
+    }
     format!(
         "https://accounts.google.com/o/oauth2/v2/auth\
          ?client_id={}\

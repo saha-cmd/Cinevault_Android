@@ -8,6 +8,7 @@ pub mod media_service;
 pub mod models;
 pub mod tmdb;
 pub mod ui;
+pub mod updater;
 
 /// Install the pure-Rust `ring` crypto provider for `rustls` / `reqwest` once per process.
 pub fn init_crypto_provider() {
@@ -36,6 +37,7 @@ pub extern "C" fn android_main(app: android_activity::AndroidApp) {
     }));
     init_crypto_provider();
     log::info!("CineVault android_main initialized (crypto provider + logger ready)");
+    android_bridge::init_android_activity(app.vm_as_ptr(), app.activity_as_ptr());
 
     if let Some(data_path) = app.internal_data_path() {
         let _ = std::fs::create_dir_all(&data_path);

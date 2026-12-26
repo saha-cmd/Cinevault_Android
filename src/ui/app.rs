@@ -1,9 +1,11 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::time::{Duration, Instant};
 
 use egui::{Color32, CornerRadius, Pos2, Rect, Sense, Stroke, Vec2};
 use tokio::sync::mpsc;
 
-use crate::android_bridge::{self, LifecycleSignal, SafBridgeEvent};
+use crate::android_bridge::{self, InstallLaunchStatus, LifecycleSignal, SafBridgeEvent};
 use crate::config::{AppPaths, AppSettings};
 use crate::db::{Database, LibraryStatusIndex};
 use crate::google_drive::{self, GoogleDriveTokens, PkceSession};
@@ -20,6 +22,10 @@ use crate::ui::theme;
 use crate::ui::trending_list::{
     TrendingListAction, TrendingListState, render_trending_list_view,
 };
+use crate::ui::update_modal::{
+    UpdateModalAction, UpdateModalPhase, UpdateModalState, render_update_modal,
+};
+use crate::updater::{self, UpdateRelease};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveTab {
@@ -77,6 +83,11 @@ pub struct CineVaultApp {
     pending_pkce: Option<PkceSession>,
     is_syncing: bool,
     pending_sync_deadline: Option<Instant>,
+
+    // GitHub Release Auto-Updater
+    latest_update_release: Option<UpdateRelease>,
+    update_modal: Option<UpdateModalState>,
+    update_check_in_flight: bool,
 
     toast: Option<ToastBanner>,
 }
@@ -157,6 +168,9 @@ impl CineVaultApp {
             pending_pkce: None,
             is_syncing: false,
             pending_sync_deadline: None,
+            latest_update_release: None,
+            update_modal: None,
+            update_check_in_flight: false,
             toast: None,
         };
 
@@ -190,8 +204,9 @@ impl CineVaultApp {
                 app.spawn_imdb_refresh(egui_ctx.clone());
             }
             if app.drive_tokens.is_some() && app.settings.google_drive_auto_sync {
-                app.spawn_drive_sync(egui_ctx);
+                app.spawn_drive_sync(egui_ctx.clone());
             }
+            app.spawn_update_check(false, egui_ctx);
         }
 
         app
@@ -493,6 +508,158 @@ impl CineVaultApp {
         });
     }
 
+    fn updates_dir(&self) -> std::path::PathBuf {
+        self.paths.base_dir.join("updates")
+    }
+
+    fn spawn_update_check(&mut self, manual: bool, egui_ctx: Option<egui::Context>) {
+        if self.update_check_in_flight {
+            return;
+        }
+        self.update_check_in_flight = true;
+        let client = self.client.clone();
+        let tx = self.event_tx.clone();
+        self.rt.spawn(async move {
+            match updater::check_latest_release(&client).await {
+                Ok(release) => {
+                    if updater::is_newer_version(updater::CURRENT_APP_VERSION, &release.version) {
+                        let _ = tx.send(AppEvent::UpdateAvailable {
+                            release: Box::new(release),
+                            manual,
+                        });
+                    } else {
+                        let _ = tx.send(AppEvent::UpdateUpToDate {
+                            latest_version: release.version,
+                            manual,
+                        });
+                    }
+                }
+                Err(err) => {
+                    if !manual && err.is_silent_on_boot() {
+                        log::warn!("[Updater] Silent boot check skipped: {}", err.message());
+                    } else {
+                        let _ = tx.send(AppEvent::UpdateCheckFailed {
+                            error: err.message(),
+                            manual,
+                        });
+                    }
+                }
+            }
+            if let Some(ctx) = egui_ctx {
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    fn spawn_apk_download(&mut self, release: UpdateRelease, egui_ctx: Option<egui::Context>) {
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let updates_dir = self.updates_dir();
+        let version = release.version.clone();
+        let tx = self.event_tx.clone();
+        let cancel_for_task = Arc::clone(&cancel_flag);
+        let ctx_for_task = egui_ctx.clone();
+
+        if let Some(modal) = &mut self.update_modal {
+            modal.phase = UpdateModalPhase::Downloading {
+                downloaded: 0,
+                total: (release.apk_size > 0).then_some(release.apk_size),
+            };
+            modal.cancel_flag = Some(cancel_flag);
+        } else {
+            let mut modal = UpdateModalState::new(release.clone(), None);
+            modal.phase = UpdateModalPhase::Downloading {
+                downloaded: 0,
+                total: (release.apk_size > 0).then_some(release.apk_size),
+            };
+            modal.cancel_flag = Some(cancel_flag);
+            self.update_modal = Some(modal);
+        }
+
+        self.rt.spawn(async move {
+            let dl_client = updater::build_download_http_client();
+            let tx_prog = tx.clone();
+            let ctx_prog = ctx_for_task.clone();
+            match updater::download_apk_streaming(
+                &dl_client,
+                &release,
+                &updates_dir,
+                cancel_for_task,
+                move |downloaded, total| {
+                    let _ = tx_prog.send(AppEvent::UpdateDownloadProgress { downloaded, total });
+                    if let Some(ctx) = &ctx_prog {
+                        ctx.request_repaint();
+                    }
+                },
+            )
+            .await
+            {
+                Ok(apk_path) => {
+                    let _ = tx.send(AppEvent::UpdateDownloadFinished { version, apk_path });
+                }
+                Err(error) => {
+                    let _ = tx.send(AppEvent::UpdateDownloadFailed { error });
+                }
+            }
+            if let Some(ctx) = ctx_for_task {
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    fn maybe_reopen_update_modal(&mut self) {
+        if self.update_modal.is_some() {
+            return;
+        }
+        let Some(release) = self.latest_update_release.clone() else {
+            return;
+        };
+        let now_epoch = chrono::Utc::now().timestamp();
+        if updater::should_show_auto_prompt(
+            updater::CURRENT_APP_VERSION,
+            &release.version,
+            &self.settings.skipped_update_version,
+            self.settings.update_remind_after_epoch,
+            now_epoch,
+        ) {
+            let cached = updater::existing_downloaded_apk(&self.updates_dir(), &release);
+            self.update_modal = Some(UpdateModalState::new(release, cached));
+        }
+    }
+
+    fn handle_install_apk(&mut self, apk_path: &std::path::Path) {
+        match android_bridge::install_apk(apk_path) {
+            Ok(InstallLaunchStatus::Launched) => {
+                if let Some(modal) = &mut self.update_modal {
+                    modal.phase = UpdateModalPhase::ReadyToInstall {
+                        apk_path: apk_path.to_path_buf(),
+                        status_note: Some(
+                            "Installer opened. Tap Install Now if you need to reopen it."
+                                .to_string(),
+                        ),
+                    };
+                }
+            }
+            Ok(InstallLaunchStatus::PermissionRequired(msg)) => {
+                if let Some(modal) = &mut self.update_modal {
+                    modal.phase = UpdateModalPhase::ReadyToInstall {
+                        apk_path: apk_path.to_path_buf(),
+                        status_note: Some(msg),
+                    };
+                }
+            }
+            Err(err) => {
+                if let Some(modal) = &mut self.update_modal {
+                    modal.phase = UpdateModalPhase::ReadyToInstall {
+                        apk_path: apk_path.to_path_buf(),
+                        status_note: Some(err),
+                    };
+                } else {
+                    self.show_toast(err, true);
+                }
+            }
+        }
+    }
+
     fn spawn_drive_sync(&mut self, egui_ctx: Option<egui::Context>) {
         if self.is_syncing || self.drive_tokens.is_none() {
             return;
@@ -686,6 +853,76 @@ impl CineVaultApp {
                         false,
                     );
                 }
+                AppEvent::UpdateAvailable { release, manual } => {
+                    self.update_check_in_flight = false;
+                    let rel = *release;
+                    self.latest_update_release = Some(rel.clone());
+                    let now_epoch = chrono::Utc::now().timestamp();
+                    let should_open = manual
+                        || updater::should_show_auto_prompt(
+                            updater::CURRENT_APP_VERSION,
+                            &rel.version,
+                            &self.settings.skipped_update_version,
+                            self.settings.update_remind_after_epoch,
+                            now_epoch,
+                        );
+                    if should_open {
+                        let cached = updater::existing_downloaded_apk(&self.updates_dir(), &rel);
+                        self.update_modal = Some(UpdateModalState::new(rel, cached));
+                    }
+                }
+                AppEvent::UpdateUpToDate {
+                    latest_version,
+                    manual,
+                } => {
+                    self.update_check_in_flight = false;
+                    // Clean up stale APKs when already on the latest version.
+                    updater::cleanup_stale_apks(&self.updates_dir(), None);
+                    if manual {
+                        self.show_toast(
+                            format!("You are up to date (v{latest_version})"),
+                            false,
+                        );
+                    }
+                }
+                AppEvent::UpdateCheckFailed { error, manual } => {
+                    self.update_check_in_flight = false;
+                    if manual {
+                        self.show_toast(format!("Update check failed: {error}"), true);
+                    } else {
+                        log::warn!("[Updater] Background check failed: {error}");
+                    }
+                }
+                AppEvent::UpdateDownloadProgress { downloaded, total } => {
+                    if let Some(modal) = &mut self.update_modal
+                        && matches!(modal.phase, UpdateModalPhase::Downloading { .. })
+                    {
+                        modal.phase = UpdateModalPhase::Downloading { downloaded, total };
+                    }
+                }
+                AppEvent::UpdateDownloadFinished { version: _, apk_path } => {
+                    if let Some(modal) = &mut self.update_modal {
+                        modal.cancel_flag = None;
+                        modal.cached_apk_path = Some(apk_path.clone());
+                        modal.phase = UpdateModalPhase::ReadyToInstall {
+                            apk_path: apk_path.clone(),
+                            status_note: None,
+                        };
+                    }
+                    self.handle_install_apk(&apk_path);
+                }
+                AppEvent::UpdateDownloadFailed { error } => {
+                    if let Some(modal) = &mut self.update_modal {
+                        modal.cancel_flag = None;
+                        if error == "Download cancelled." {
+                            modal.phase = UpdateModalPhase::Prompt;
+                        } else {
+                            modal.phase = UpdateModalPhase::Error { message: error };
+                        }
+                    } else {
+                        self.show_toast(error, true);
+                    }
+                }
                 AppEvent::Toast { message, is_error } => {
                     self.show_toast(message, is_error);
                 }
@@ -772,6 +1009,7 @@ impl CineVaultApp {
                     if self.drive_tokens.is_some() && self.settings.google_drive_auto_sync {
                         self.spawn_drive_sync(Some(ctx.clone()));
                     }
+                    self.maybe_reopen_update_modal();
                 }
                 LifecycleSignal::Pause => {
                     if self.pending_sync_deadline.is_some()
@@ -1771,9 +2009,9 @@ impl eframe::App for CineVaultApp {
                                             let auth_url =
                                                 google_drive::build_oauth_authorize_url(&session);
                                             self.pending_pkce = Some(session);
-                                            if !android_bridge::open_custom_tab(&auth_url) {
+                                            if let Err(err) = android_bridge::open_custom_tab(&auth_url) {
                                                 self.show_toast(
-                                                    "Could not launch Chrome Custom Tab",
+                                                    format!("Browser launch failed: {err}"),
                                                     true,
                                                 );
                                             }
@@ -1818,6 +2056,10 @@ impl eframe::App for CineVaultApp {
                                                 false,
                                             );
                                         }
+                                        SettingsAction::CheckForUpdates => {
+                                            self.spawn_update_check(true, Some(ctx.clone()));
+                                            self.show_toast("Checking for updates...", false);
+                                        }
                                         SettingsAction::SaveSettings => {
                                             if let Err(err) =
                                                 self.settings.save(&self.paths.app_settings_path)
@@ -1858,6 +2100,62 @@ impl eframe::App for CineVaultApp {
                     StatusSheetAction::Close => {
                         self.status_sheet_item = None;
                     }
+                }
+            }
+        }
+
+        // Noir Gold GitHub Release Update Modal
+        if let Some(modal_action) = self
+            .update_modal
+            .as_ref()
+            .and_then(|state| render_update_modal(&ctx, state))
+        {
+            match modal_action {
+                UpdateModalAction::StartDownload => {
+                    if let Some(release) = self.update_modal.as_ref().map(|m| m.release.clone()) {
+                        self.spawn_apk_download(release, Some(ctx.clone()));
+                    }
+                }
+                UpdateModalAction::CancelDownload => {
+                    if let Some(flag) = self
+                        .update_modal
+                        .as_ref()
+                        .and_then(|m| m.cancel_flag.as_ref())
+                    {
+                        flag.store(true, AtomicOrdering::Relaxed);
+                    }
+                }
+                UpdateModalAction::InstallNow(apk_path) => {
+                    self.handle_install_apk(&apk_path);
+                }
+                UpdateModalAction::OpenReleasePage(url) => {
+                    if !url.is_empty() {
+                        android_bridge::open_external_url(&url);
+                    }
+                }
+                UpdateModalAction::RemindLater => {
+                    self.settings.update_remind_after_epoch =
+                        chrono::Utc::now().timestamp() + updater::REMIND_LATER_SECONDS;
+                    if let Err(err) = self.settings.save(&self.paths.app_settings_path) {
+                        self.show_toast(format!("Settings save error: {err}"), true);
+                    }
+                    self.update_modal = None;
+                }
+                UpdateModalAction::SkipVersion => {
+                    if let Some(ver) = self
+                        .update_modal
+                        .as_ref()
+                        .map(|m| m.release.version.clone())
+                    {
+                        self.settings.skipped_update_version = ver;
+                        if let Err(err) = self.settings.save(&self.paths.app_settings_path) {
+                            self.show_toast(format!("Settings save error: {err}"), true);
+                        }
+                    }
+                    self.update_modal = None;
+                }
+                UpdateModalAction::Close => {
+                    self.update_modal = None;
                 }
             }
         }

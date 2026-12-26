@@ -6,3 +6,4 @@ pub mod poster_card;
 pub mod settings_view;
 pub mod theme;
 pub mod trending_list;
+pub mod update_modal;

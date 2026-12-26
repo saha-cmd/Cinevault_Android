@@ -49,6 +49,10 @@ pub struct AppSettings {
     pub tmdb_api_key: String,
     /// Optional override for Google Drive Android OAuth client ID (for developer builds).
     pub google_client_id: String,
+    /// Last release version the user explicitly chose to skip (empty = none).
+    pub skipped_update_version: String,
+    /// Unix epoch seconds after which the 24-hour "Remind Me Later" snooze expires (0 = inactive).
+    pub update_remind_after_epoch: i64,
 }
 
 impl Default for AppSettings {
@@ -60,6 +64,8 @@ impl Default for AppSettings {
             omdb_api_key: String::new(),
             tmdb_api_key: String::new(),
             google_client_id: String::new(),
+            skipped_update_version: String::new(),
+            update_remind_after_epoch: 0,
         }
     }
 }
@@ -117,5 +123,22 @@ mod tests {
         let loaded = AppSettings::load(&paths.app_settings_path);
         assert_eq!(loaded, settings);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_deserialize_backward_compatible_without_update_fields() {
+        let legacy_json = r#"{
+            "streaming_region": "IN",
+            "google_drive_auto_sync": false,
+            "developer_options_enabled": true,
+            "omdb_api_key": "",
+            "tmdb_api_key": "",
+            "google_client_id": "cid"
+        }"#;
+        let parsed: AppSettings = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.streaming_region, "IN");
+        assert!(!parsed.google_drive_auto_sync);
+        assert_eq!(parsed.skipped_update_version, "");
+        assert_eq!(parsed.update_remind_after_epoch, 0);
     }
 }

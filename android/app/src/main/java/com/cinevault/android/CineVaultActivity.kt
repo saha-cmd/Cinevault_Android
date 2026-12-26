@@ -7,10 +7,13 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.os.Looper
+import android.provider.Settings
 import android.util.Log
 import androidx.browser.customtabs.CustomTabsIntent
+import androidx.core.content.FileProvider
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import java.io.File
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -41,16 +44,37 @@ class CineVaultActivity : NativeActivity() {
     }
 
     private var pendingExportJson: String? = null
+    private var pendingInstallApkPath: String? = null
+    @Volatile private var lastLaunchError: String? = null
+    @Volatile private var cachedSafeAreaInsets: IntArray = intArrayOf(0, 0, 0, 0)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         WindowCompat.setDecorFitsSystemWindows(window, false)
+        window?.decorView?.setOnApplyWindowInsetsListener { view, insets ->
+            try {
+                val compat = WindowInsetsCompat.toWindowInsetsCompat(insets, view)
+                val bars = compat.getInsets(
+                    WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+                )
+                cachedSafeAreaInsets = intArrayOf(bars.top, bars.right, bars.bottom, bars.left)
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to update cached safe-area insets", e)
+            }
+            insets
+        }
+        window?.decorView?.let { v -> v.post { v.requestApplyInsets() } }
         handleOAuthIntent(intent)
     }
 
     override fun onResume() {
         super.onResume()
         nativeOnLifecycleEvent(true)
+        val pendingPath = pendingInstallApkPath
+        if (pendingPath != null && packageManager.canRequestPackageInstalls()) {
+            pendingInstallApkPath = null
+            launchApkInstallerDirect(pendingPath)
+        }
     }
 
     override fun onPause() {
@@ -74,13 +98,12 @@ class CineVaultActivity : NativeActivity() {
 
     @Suppress("unused")
     fun getSafeAreaInsets(): IntArray {
-        val decor = window?.decorView ?: return intArrayOf(0, 0, 0, 0)
-        val rootInsets = decor.rootWindowInsets ?: return intArrayOf(0, 0, 0, 0)
-        val compat = WindowInsetsCompat.toWindowInsetsCompat(rootInsets, decor)
-        val bars = compat.getInsets(
-            WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
-        )
-        return intArrayOf(bars.top, bars.right, bars.bottom, bars.left)
+        return cachedSafeAreaInsets
+    }
+
+    @Suppress("unused")
+    fun getLastLaunchError(): String {
+        return lastLaunchError ?: ""
     }
 
     private fun runOnUiThreadBlocking(block: () -> Boolean): Boolean {
@@ -93,6 +116,8 @@ class CineVaultActivity : NativeActivity() {
             try {
                 result.set(block())
             } catch (e: Exception) {
+                val msg = "${e.javaClass.simpleName}: ${e.message ?: "UI thread action failed"}"
+                lastLaunchError = msg
                 Log.e(TAG, "UI thread action failed", e)
             } finally {
                 latch.countDown()
@@ -100,41 +125,121 @@ class CineVaultActivity : NativeActivity() {
         }
         return try {
             if (!latch.await(2, TimeUnit.SECONDS)) {
-                Log.e(TAG, "Timed out waiting for UI thread action")
+                val msg = "Timed out waiting for Android UI thread to launch browser"
+                lastLaunchError = msg
+                Log.e(TAG, msg)
                 false
             } else {
                 result.get()
             }
         } catch (e: InterruptedException) {
             Thread.currentThread().interrupt()
-            Log.e(TAG, "Interrupted waiting for UI thread action", e)
+            val msg = "Interrupted waiting for UI thread: ${e.message}"
+            lastLaunchError = msg
+            Log.e(TAG, msg, e)
             false
         }
     }
 
+    private fun logBrowserCandidates(viewIntent: Intent) {
+        try {
+            val viewMatches = packageManager.queryIntentActivities(viewIntent, 0)
+            val ctIntent = Intent("android.support.customtabs.action.CustomTabsService")
+            val ctMatches = packageManager.queryIntentServices(ctIntent, 0)
+            val viewPkgs = viewMatches.joinToString(", ") { it.activityInfo.packageName }
+            val ctPkgs = ctMatches.joinToString(", ") { it.serviceInfo.packageName }
+            Log.e(
+                TAG,
+                "Browser candidates — ACTION_VIEW (${viewMatches.size}): [$viewPkgs]; CustomTabsService (${ctMatches.size}): [$ctPkgs]"
+            )
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed querying PackageManager for browser candidates", e)
+        }
+    }
+
     private fun openExternalUrlDirect(url: String): Boolean {
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+            addCategory(Intent.CATEGORY_BROWSABLE)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
         return try {
-            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
             startActivity(intent)
             true
         } catch (e: ActivityNotFoundException) {
-            Log.e(TAG, "No activity found to open URL: $url", e)
+            val msg = "No browser app found to open URL (${e.javaClass.simpleName}: ${e.message})"
+            lastLaunchError = msg
+            Log.e(TAG, "$msg — url=$url", e)
+            logBrowserCandidates(intent)
             false
         } catch (e: Exception) {
+            val msg = "${e.javaClass.simpleName}: ${e.message ?: "Failed to open external URL"}"
+            lastLaunchError = msg
             Log.e(TAG, "Failed to open external URL: $url", e)
+            logBrowserCandidates(intent)
             false
         }
     }
 
     @Suppress("unused")
     fun openExternalUrl(url: String): Boolean {
+        lastLaunchError = null
         return runOnUiThreadBlocking { openExternalUrlDirect(url) }
+    }
+
+    private fun launchApkInstallerDirect(apkPath: String): String {
+        return try {
+            val apkFile = File(apkPath)
+            if (!apkFile.exists() || !apkFile.isFile || !apkFile.canRead()) {
+                val msg = "APK file is missing or unreadable: $apkPath"
+                Log.e(TAG, msg)
+                return msg
+            }
+            if (!packageManager.canRequestPackageInstalls()) {
+                pendingInstallApkPath = apkPath
+                val settingsIntent = Intent(
+                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:$packageName")
+                ).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                startActivity(settingsIntent)
+                return "PERMISSION_REQUIRED: Allow 'Install unknown apps' for CineVault, then tap Install again."
+            }
+            val contentUri = FileProvider.getUriForFile(
+                this,
+                "$packageName.fileprovider",
+                apkFile
+            )
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(contentUri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
+            ""
+        } catch (e: Exception) {
+            val msg = "${e.javaClass.simpleName}: ${e.message ?: "Failed to launch APK installer"}"
+            Log.e(TAG, "installApk failed for $apkPath", e)
+            msg
+        }
+    }
+
+    @Suppress("unused")
+    fun installApk(apkPath: String): String {
+        var resultMessage = ""
+        val ok = runOnUiThreadBlocking {
+            resultMessage = launchApkInstallerDirect(apkPath)
+            true
+        }
+        return if (ok) {
+            resultMessage
+        } else {
+            lastLaunchError ?: "Timed out waiting for Android UI thread to launch APK installer"
+        }
     }
 
     @Suppress("unused")
     fun openCustomTab(url: String): Boolean {
+        lastLaunchError = null
         return runOnUiThreadBlocking {
             try {
                 val customTabsIntent = CustomTabsIntent.Builder()
@@ -143,8 +248,15 @@ class CineVaultActivity : NativeActivity() {
                 customTabsIntent.launchUrl(this, Uri.parse(url))
                 true
             } catch (e: Exception) {
+                val ctErr = "CustomTabs ${e.javaClass.simpleName}: ${e.message}"
                 Log.e(TAG, "CustomTabs launch failed for $url; falling back to ACTION_VIEW", e)
-                openExternalUrlDirect(url)
+                val ok = openExternalUrlDirect(url)
+                if (!ok && lastLaunchError == null) {
+                    lastLaunchError = ctErr
+                } else if (!ok) {
+                    lastLaunchError = "$ctErr | Fallback: $lastLaunchError"
+                }
+                ok
             }
         }
     }

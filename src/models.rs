@@ -1,5 +1,9 @@
+use std::path::PathBuf;
+
 use chrono::{DateTime, NaiveDateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+use crate::updater::UpdateRelease;
 
 /// User tracking status for a library entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -813,6 +817,29 @@ pub enum AppEvent {
     },
     ImdbDatasetRefreshed {
         row_count: usize,
+    },
+    UpdateAvailable {
+        release: Box<UpdateRelease>,
+        manual: bool,
+    },
+    UpdateUpToDate {
+        latest_version: String,
+        manual: bool,
+    },
+    UpdateCheckFailed {
+        error: String,
+        manual: bool,
+    },
+    UpdateDownloadProgress {
+        downloaded: u64,
+        total: Option<u64>,
+    },
+    UpdateDownloadFinished {
+        version: String,
+        apk_path: PathBuf,
+    },
+    UpdateDownloadFailed {
+        error: String,
     },
     Toast {
         message: String,

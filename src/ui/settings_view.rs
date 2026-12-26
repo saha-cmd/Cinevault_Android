@@ -33,6 +33,7 @@ pub enum SettingsAction {
     ExportJsonSaf,
     ImportJsonSaf,
     RefreshImdbDataset,
+    CheckForUpdates,
     SaveSettings,
 }
 
@@ -365,6 +366,81 @@ pub fn render_settings_view(
                             );
                             if btn_resp.clicked() {
                                 action = Some(SettingsAction::RefreshImdbDataset);
+                            }
+                        });
+                    });
+                });
+
+            // Hairline divider before App Updates row
+            paint_full_divider(ui);
+
+            // Row 3: App Version & Manual Update Check
+            egui::Frame::NONE
+                .inner_margin(egui::Margin::symmetric(14, 12))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        let (well_rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(36.0), Sense::hover());
+                        theme::paint_icon_well(ui.painter(), well_rect, false);
+                        theme::paint_refresh_icon(
+                            ui.painter(),
+                            Rect::from_center_size(well_rect.center(), Vec2::splat(17.0)),
+                            theme::PRIMARY,
+                        );
+
+                        ui.add_space(4.0);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.label(
+                                egui::RichText::new("App Updates")
+                                    .color(theme::TEXT_PRIMARY)
+                                    .strong()
+                                    .size(14.0),
+                            );
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Current version v{}",
+                                    crate::updater::CURRENT_APP_VERSION
+                                ))
+                                .color(theme::TEXT_MUTED)
+                                .size(11.5),
+                            );
+                        });
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let label_galley = ui.painter().layout_no_wrap(
+                                "Check for Updates".to_string(),
+                                egui::FontId::proportional(12.0),
+                                theme::TEXT_PRIMARY,
+                            );
+                            let btn_w = (12.0 + label_galley.size().x + 12.0).max(118.0);
+                            let btn_h = 31.0;
+                            let (btn_rect, btn_resp) =
+                                ui.allocate_exact_size(Vec2::new(btn_w, btn_h), Sense::click());
+                            let bg = if btn_resp.hovered() {
+                                PILL_SURFACE_HOVER
+                            } else {
+                                PILL_SURFACE_BG
+                            };
+                            ui.painter()
+                                .rect_filled(btn_rect, CornerRadius::same(255), bg);
+                            ui.painter().rect_stroke(
+                                btn_rect,
+                                CornerRadius::same(255),
+                                Stroke::new(1.0, PILL_SURFACE_BORDER),
+                                egui::StrokeKind::Inside,
+                            );
+                            ui.painter().galley(
+                                Pos2::new(
+                                    btn_rect.center().x - label_galley.size().x * 0.5,
+                                    btn_rect.center().y - label_galley.size().y * 0.5,
+                                ),
+                                label_galley,
+                                theme::TEXT_PRIMARY,
+                            );
+                            if btn_resp.clicked() {
+                                action = Some(SettingsAction::CheckForUpdates);
                             }
                         });
                     });
