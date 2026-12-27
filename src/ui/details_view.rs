@@ -1,14 +1,20 @@
-use egui::{Color32, CornerRadius, Pos2, Rect, Sense, Stroke, Vec2};
+use egui::{Color32, CornerRadius, Pos2, Rect, Sense, Stroke, Vec2, epaint};
 
 use crate::android_bridge;
 use crate::db::LibraryStatusIndex;
 use crate::image_cache::ImageCache;
 use crate::models::{
-    AppEvent, LibraryEntry, MediaGenre, MediaItem, WatchProvidersResult, WatchStatus,
-    format_duration_seconds, now_timestamp, parse_duration_seconds,
+    AppEvent, LibraryEntry, MediaGenre, MediaItem, WatchProvider, WatchProvidersResult,
+    WatchStatus, format_duration_seconds, now_timestamp, parse_duration_seconds,
 };
 use crate::ui::poster_card;
 use crate::ui::theme;
+
+const PAD_X: f32 = 14.0;
+const POSTER_W: f32 = 104.0;
+const POSTER_H: f32 = 156.0;
+const INPUT_BG: Color32 = Color32::from_rgb(12, 15, 22); // #0C0F16
+const SYNOPSIS_COLLAPSE_CHARS: usize = 220;
 
 pub struct DetailsState {
     pub item: MediaItem,
@@ -20,10 +26,15 @@ pub struct DetailsState {
     pub primary_genre: Option<MediaGenre>,
     pub similar_items: Vec<MediaItem>,
     pub similar_loading: bool,
+    pub synopsis_expanded: bool,
 }
 
 impl DetailsState {
-    pub fn open(item: MediaItem, existing: Option<LibraryEntry>, providers: WatchProvidersResult) -> Self {
+    pub fn open(
+        item: MediaItem,
+        existing: Option<LibraryEntry>,
+        providers: WatchProvidersResult,
+    ) -> Self {
         let in_library = existing.is_some();
         let draft = existing.unwrap_or_else(|| item.to_library_entry(WatchStatus::WatchLater));
         let paused_input = if draft.paused_at_seconds > 0 {
@@ -43,6 +54,7 @@ impl DetailsState {
             primary_genre,
             similar_items: Vec::new(),
             similar_loading: true,
+            synopsis_expanded: false,
         }
     }
 
@@ -109,6 +121,40 @@ pub enum DetailsAction {
     RemoveEntry(LibraryEntry),
 }
 
+/// True for reference/review links (IMDb Reference, Rotten Tomatoes Reviews) that belong
+/// under `"References & Reviews"` rather than direct video streaming `"Where to Watch"`.
+pub(crate) fn is_reference_provider(prov: &WatchProvider) -> bool {
+    let name = prov.provider_name.to_ascii_lowercase();
+    let kind = prov.provider_type.to_ascii_lowercase();
+    name == "imdb"
+        || name.starts_with("imdb ")
+        || name.contains("rotten tomatoes")
+        || kind.contains("reference")
+        || kind.contains("review")
+}
+
+/// Partition combined `flatrate + rent + buy` providers into `(streaming, references)`.
+pub(crate) fn partition_providers(
+    providers: &WatchProvidersResult,
+) -> (Vec<&WatchProvider>, Vec<&WatchProvider>) {
+    let mut streaming = Vec::new();
+    let mut references = Vec::new();
+    for prov in providers
+        .flatrate
+        .iter()
+        .chain(providers.rent.iter())
+        .chain(providers.buy.iter())
+    {
+        if is_reference_provider(prov) {
+            references.push(prov);
+        } else {
+            streaming.push(prov);
+        }
+    }
+    (streaming, references)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn render_details_view(
     ui: &mut egui::Ui,
     state: &mut DetailsState,
@@ -117,552 +163,1354 @@ pub fn render_details_view(
     rt: &tokio::runtime::Handle,
     client: &reqwest::Client,
     tx: &tokio::sync::mpsc::UnboundedSender<AppEvent>,
+    top_inset: f32,
 ) -> Option<DetailsAction> {
     let mut action: Option<DetailsAction> = None;
-
-    ui.horizontal(|ui| {
-        if theme::glass_button(ui, "Back").clicked() {
-            action = Some(DetailsAction::Back);
-        }
-        if state.is_loading {
-            ui.spinner();
-            ui.label(
-                egui::RichText::new("Enriching metadata...")
-                    .color(theme::TEXT_MUTED)
-                    .size(12.5),
-            );
-        }
-    });
-
-    ui.add_space(8.0);
-
-    // 1. Hero Backdrop + Poster Header
     let avail_w = ui.available_width();
-    let backdrop_h = 200.0;
-    let (hero_rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, backdrop_h), Sense::hover());
-    let painter = ui.painter_at(hero_rect);
-    painter.rect_filled(hero_rect, CornerRadius::same(14), theme::BG_CARD);
+    let info_w = (avail_w - PAD_X * 2.0 - POSTER_W - 14.0).max(120.0);
 
+    // Pre-estimate right info column height so the hero container expands cleanly with zero clipping
+    let info_est_h = estimate_info_column_height(ui.painter(), &state.item, info_w);
+    let content_h = POSTER_H.max(info_est_h);
+    let top_bar_clear = top_inset + 58.0;
+    let hero_h = (265.0 + top_inset).max(top_bar_clear + content_h + 14.0);
+
+    // 1. Cinematic Full-Bleed Hero Header (zero horizontal margin, flush at top under status bar)
+    let (hero_rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, hero_h), Sense::hover());
     let bg_url = if !state.item.backdrop_path.is_empty() {
         &state.item.backdrop_path
     } else {
         &state.item.poster_path
     };
-    theme::paint_placeholder_gradient(&painter, hero_rect, CornerRadius::same(14));
-    if let Some((tex, tex_size)) = image_cache.get_or_request_sized(bg_url, rt, client, tx, ui.ctx()) {
-        theme::paint_image_aspect_fill(&painter, hero_rect, tex, tex_size, Color32::WHITE);
-        painter.rect_filled(
+    let backdrop_painter = ui.painter_at(hero_rect);
+    theme::paint_placeholder_gradient(&backdrop_painter, hero_rect, CornerRadius::ZERO);
+    if let Some((tex, tex_size)) =
+        image_cache.get_or_request_sized(bg_url, rt, client, tx, ui.ctx())
+    {
+        theme::paint_image_aspect_fill_aligned(
+            &backdrop_painter,
             hero_rect,
-            CornerRadius::same(14),
-            Color32::from_rgba_unmultiplied(8, 10, 15, 165),
+            tex,
+            tex_size,
+            0.18,
+            Color32::WHITE,
         );
     }
+    paint_details_backdrop_scrim(&backdrop_painter, hero_rect);
 
-    let poster_w = 104.0;
-    let poster_h = 156.0;
-    let poster_rect = Rect::from_min_size(
-        hero_rect.min + Vec2::new(14.0, 22.0),
-        Vec2::new(poster_w, poster_h),
+    // Floating translucent circular Back button (clears Android status bar / cutout)
+    let back_center = Pos2::new(hero_rect.min.x + PAD_X + 18.0, hero_rect.min.y + top_inset + 28.0);
+    let back_hit = Rect::from_center_size(back_center, Vec2::splat(42.0));
+    let back_resp = ui
+        .interact(back_hit, ui.scope_id().with("details_floating_back"), Sense::click())
+        .on_hover_text("Back");
+    let back_bg = if back_resp.hovered() {
+        Color32::from_rgba_unmultiplied(24, 29, 42, 220)
+    } else {
+        Color32::from_rgba_unmultiplied(12, 15, 22, 185)
+    };
+    ui.painter().circle_filled(back_center, 18.0, back_bg);
+    ui.painter().circle_stroke(
+        back_center,
+        18.0,
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 38)),
     );
-    theme::paint_placeholder_gradient(&painter, poster_rect, CornerRadius::same(10));
-    if let Some((ptex, ptex_size)) =
-        image_cache.get_or_request_sized(&state.item.poster_path, rt, client, tx, ui.ctx())
-    {
-        theme::paint_image_aspect_fill(&painter, poster_rect, ptex, ptex_size, Color32::WHITE);
+    theme::paint_back_arrow_icon(
+        ui.painter(),
+        Rect::from_center_size(back_center, Vec2::splat(17.0)),
+        theme::TEXT_PRIMARY,
+    );
+    if back_resp.clicked() {
+        action = Some(DetailsAction::Back);
     }
-    painter.rect_stroke(
+
+    // Subtle enriching indicator in top-right corner when loading metadata
+    if state.is_loading {
+        let spin_rect = Rect::from_center_size(
+            Pos2::new(hero_rect.max.x - PAD_X - 14.0, back_center.y),
+            Vec2::splat(18.0),
+        );
+        let mut spin_ui = ui.new_child(egui::UiBuilder::new().max_rect(spin_rect));
+        spin_ui.add(egui::Spinner::new().size(15.0));
+    }
+
+    // Overlapping 2:3 Poster (left) + Metadata Stack (right) bottom-aligned near hero base
+    let bottom_y = hero_rect.max.y - 12.0;
+    let poster_rect = Rect::from_min_size(
+        Pos2::new(hero_rect.min.x + PAD_X, bottom_y - POSTER_H),
+        Vec2::new(POSTER_W, POSTER_H),
+    );
+    let poster_rounding = CornerRadius::same(10);
+    let poster_painter = ui.painter_at(poster_rect);
+    theme::paint_placeholder_gradient(&poster_painter, poster_rect, poster_rounding);
+    let p_url = if !state.item.poster_path.is_empty() {
+        &state.item.poster_path
+    } else {
+        &state.item.backdrop_path
+    };
+    if let Some((ptex, ptex_size)) =
+        image_cache.get_or_request_sized(p_url, rt, client, tx, ui.ctx())
+    {
+        theme::paint_rounded_image_aspect_fill(ui, poster_rect, poster_rounding, ptex, ptex_size);
+    }
+    ui.painter().rect_stroke(
         poster_rect,
-        CornerRadius::same(10),
-        Stroke::new(1.0, theme::GOLD_BORDER_SUBTLE),
+        poster_rounding,
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(232, 176, 75, 115)),
         egui::StrokeKind::Inside,
     );
 
-    // Title block right of poster
+    // Right Info Column anchored bottom-up inside the scrim for tight visual balance
     let info_rect = Rect::from_min_max(
-        Pos2::new(poster_rect.max.x + 14.0, hero_rect.min.y + 20.0),
-        hero_rect.max - Vec2::new(14.0, 14.0),
+        Pos2::new(poster_rect.max.x + 14.0, hero_rect.min.y + top_bar_clear),
+        Pos2::new(hero_rect.max.x - PAD_X, bottom_y),
     );
-    let mut info_ui = ui.new_child(egui::UiBuilder::new().max_rect(info_rect));
+    let mut info_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(info_rect)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    info_ui.set_max_width(info_w);
+    info_ui.spacing_mut().item_spacing.y = 4.0;
+
+    // Push info stack softly toward bottom if poster is taller than text
+    let vertical_slack = (info_rect.height() - info_est_h).max(0.0);
+    if vertical_slack > 4.0 {
+        info_ui.add_space(vertical_slack);
+    }
+
+    // Uppercase category badge pill
     let cat = state.item.category();
-    let (cat_bg, cat_fg) = theme::category_badge_colors(cat);
-    theme::draw_badge(&mut info_ui, cat.badge_label(), cat_bg, cat_bg, cat_fg, 11.0);
-    info_ui.add_space(4.0);
-    info_ui.label(
-        egui::RichText::new(&state.item.title)
-            .color(theme::TEXT_PRIMARY)
-            .strong()
-            .size(19.0),
+    let (cat_bg, cat_fg) = theme::library_category_badge_colors(cat);
+    paint_compact_pill(&mut info_ui, &cat.badge_label().to_uppercase(), cat_bg, cat_bg, cat_fg, 9.5, 4);
+
+    // Title (crisp bold #F8FAFC, wraps cleanly up to 3 lines)
+    let mut title_job = egui::text::LayoutJob::simple(
+        state.item.title.clone(),
+        egui::FontId::proportional(19.5),
+        theme::TEXT_PRIMARY,
+        info_w,
     );
-    if !state.item.original_title.is_empty() && state.item.original_title != state.item.title {
-        info_ui.label(
-            egui::RichText::new(&state.item.original_title)
-                .color(theme::TEXT_MUTED)
-                .size(12.5),
-        );
-    }
+    title_job.wrap = egui::text::TextWrapping {
+        max_rows: 3,
+        break_anywhere: false,
+        overflow_character: Some('.'),
+        ..Default::default()
+    };
+    info_ui.add(egui::Label::new(title_job).selectable(false));
+
+    // Tagline / Byline (up to 2 lines)
     if !state.item.tagline.is_empty() {
-        info_ui.label(
-            egui::RichText::new(&state.item.tagline)
-                .color(theme::TEXT_HERO_EYEBROW)
-                .italics()
-                .size(12.0),
+        let mut tag_job = egui::text::LayoutJob::simple(
+            state.item.tagline.clone(),
+            egui::FontId::proportional(11.5),
+            theme::TEXT_HERO_EYEBROW,
+            info_w,
         );
+        tag_job.wrap = egui::text::TextWrapping {
+            max_rows: 2,
+            break_anywhere: false,
+            overflow_character: Some('.'),
+            ..Default::default()
+        };
+        info_ui.add(egui::Label::new(tag_job).selectable(false));
     }
 
-    let mut meta_parts = Vec::new();
+    // Compact metadata line separated by vector dots
+    let mut meta_tokens: Vec<String> = Vec::new();
     if !state.item.release_year.is_empty() {
-        meta_parts.push(state.item.release_year.clone());
+        meta_tokens.push(state.item.release_year.clone());
     }
-    if state.item.runtime > 0 {
-        meta_parts.push(format!("{} min", state.item.runtime));
-    }
-    if state.item.total_seasons > 0 {
-        meta_parts.push(format!("{}S", state.item.total_seasons));
-    }
-    if state.item.total_episodes > 0 {
-        meta_parts.push(format!("{} Ep", state.item.total_episodes));
-    }
-    if !meta_parts.is_empty() {
-        info_ui.label(
-            egui::RichText::new(meta_parts.join(" | "))
-                .color(theme::TEXT_MUTED)
-                .size(12.5),
-        );
-    }
-
-    ui.add_space(12.0);
-
-    // 2. Ratings Strip
-    ui.horizontal_wrapped(|ui| {
-        if state.item.imdb_rating > 0.0 {
-            theme::draw_badge(
-                ui,
-                &format!("IMDb {:.1}", state.item.imdb_rating),
-                Color32::from_rgb(38, 29, 12),
-                theme::GOLD_RATING,
-                theme::GOLD_RATING,
-                12.5,
-            );
+    if state.item.category() == crate::models::MediaCategory::Movie {
+        if state.item.runtime > 0 {
+            meta_tokens.push(format!("{} min", state.item.runtime));
         }
-        if !state.item.rotten_tomatoes_rating.is_empty() {
-            theme::draw_badge(
-                ui,
-                &format!("RT {}", state.item.rotten_tomatoes_rating),
-                Color32::from_rgb(56, 20, 24),
-                theme::TEXT_DANGER,
-                theme::TEXT_DANGER,
-                12.5,
-            );
+    } else if state.item.total_seasons > 0 {
+        let s = state.item.total_seasons;
+        meta_tokens.push(if s == 1 {
+            "1 Season".to_string()
+        } else {
+            format!("{s} Seasons")
+        });
+    } else if state.item.total_episodes > 0 {
+        meta_tokens.push(format!("{} Ep", state.item.total_episodes));
+    }
+    for g in state.item.genres.iter().take(2) {
+        if !g.trim().is_empty() {
+            meta_tokens.push(g.trim().to_string());
         }
-        if !state.item.metacritic_rating.is_empty() {
-            theme::draw_badge(
-                ui,
-                &format!("MC {}", state.item.metacritic_rating),
-                Color32::from_rgb(18, 45, 36),
-                theme::TEXT_SUCCESS,
-                theme::TEXT_SUCCESS,
-                12.5,
-            );
-        }
-        if state.item.tmdb_rating > 0.0 {
-            theme::draw_badge(
-                ui,
-                &format!("TMDB {:.1}", state.item.tmdb_rating),
-                theme::BG_CARD,
-                theme::BORDER_CARD,
-                theme::TEXT_NAV_INACTIVE,
-                12.5,
-            );
-        }
-    });
-
-    ui.add_space(8.0);
-
-    // 3. Genre Chips
-    if !state.item.genres.is_empty() {
-        ui.horizontal_wrapped(|ui| {
-            for g in &state.item.genres {
-                theme::draw_badge(
-                    ui,
-                    g,
-                    theme::BG_INPUT,
-                    theme::BORDER_SUBTLE,
-                    theme::TEXT_NAV_INACTIVE,
-                    11.5,
+    }
+    if !meta_tokens.is_empty() {
+        info_ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            ui.spacing_mut().item_spacing.y = 2.0;
+            for (i, tok) in meta_tokens.iter().enumerate() {
+                if i > 0 {
+                    theme::paint_dot_separator(ui, theme::TEXT_MUTED);
+                }
+                ui.label(
+                    egui::RichText::new(tok)
+                        .color(theme::TEXT_MUTED)
+                        .size(11.0),
                 );
             }
         });
-        ui.add_space(10.0);
     }
 
-    // 4. Watch Trailer CTA
+    // Unified Ratings Strip (compact inline, NO chunky bordered boxes)
+    let has_any_rating = state.item.imdb_rating > 0.0
+        || !state.item.rotten_tomatoes_rating.is_empty()
+        || !state.item.metacritic_rating.is_empty()
+        || state.item.tmdb_rating > 0.0;
+    if has_any_rating {
+        info_ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 9.0;
+            ui.spacing_mut().item_spacing.y = 3.0;
+
+            if state.item.imdb_rating > 0.0 {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    let (sr, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
+                    theme::paint_star_icon(ui.painter(), sr, theme::GOLD_RATING);
+                    ui.label(
+                        egui::RichText::new(format!("{:.1}", state.item.imdb_rating))
+                            .color(theme::TEXT_PRIMARY)
+                            .strong()
+                            .size(12.5),
+                    );
+                    ui.label(
+                        egui::RichText::new("IMDb")
+                            .color(theme::TEXT_MUTED)
+                            .size(10.0),
+                    );
+                });
+            }
+            if !state.item.rotten_tomatoes_rating.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    let (tr, _) = ui.allocate_exact_size(Vec2::splat(12.5), Sense::hover());
+                    theme::paint_tomato_dot_icon(ui.painter(), tr);
+                    ui.label(
+                        egui::RichText::new(&state.item.rotten_tomatoes_rating)
+                            .color(theme::TEXT_PRIMARY)
+                            .strong()
+                            .size(12.5),
+                    );
+                    ui.label(
+                        egui::RichText::new("RT")
+                            .color(theme::TEXT_MUTED)
+                            .size(10.0),
+                    );
+                });
+            }
+            if !state.item.metacritic_rating.is_empty() {
+                let mc_val = state
+                    .item
+                    .metacritic_rating
+                    .trim_end_matches("/100")
+                    .trim();
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    paint_compact_pill(
+                        ui,
+                        "MC",
+                        Color32::from_rgb(20, 74, 52),
+                        Color32::from_rgb(38, 128, 86),
+                        theme::TEXT_SUCCESS,
+                        9.0,
+                        4,
+                    );
+                    ui.label(
+                        egui::RichText::new(mc_val)
+                            .color(theme::TEXT_PRIMARY)
+                            .strong()
+                            .size(12.5),
+                    );
+                });
+            }
+            if state.item.imdb_rating <= 0.0 && state.item.tmdb_rating > 0.0 {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    let (sr, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
+                    theme::paint_star_icon(ui.painter(), sr, theme::GOLD_RATING);
+                    ui.label(
+                        egui::RichText::new(format!("{:.1}", state.item.tmdb_rating))
+                            .color(theme::TEXT_PRIMARY)
+                            .strong()
+                            .size(12.5),
+                    );
+                    ui.label(
+                        egui::RichText::new("TMDB")
+                            .color(theme::TEXT_MUTED)
+                            .size(10.0),
+                    );
+                });
+            }
+        });
+    }
+
+    // Watch Trailer CTA (compact gold capsule with vector play triangle)
     if !state.item.trailer_url.is_empty() {
-        if theme::gold_button(ui, "Watch Trailer").clicked() {
+        info_ui.add_space(2.0);
+        if paint_watch_trailer_pill(&mut info_ui).clicked() {
             android_bridge::open_external_url(&state.item.trailer_url);
         }
-        ui.add_space(10.0);
     }
 
-    // 5. Synopsis
-    if !state.item.overview.is_empty() {
-        ui.label(
-            egui::RichText::new("Synopsis")
-                .color(theme::TEXT_PRIMARY)
-                .strong()
-                .size(16.0),
-        );
-        ui.add_space(4.0);
-        ui.label(
-            egui::RichText::new(&state.item.overview)
-                .color(theme::TEXT_NAV_INACTIVE)
-                .size(13.5),
-        );
-        ui.add_space(12.0);
-    }
+    // 2. Padded Body Sections Below Hero
+    egui::Frame::NONE
+        .inner_margin(egui::Margin {
+            left: PAD_X as i8,
+            right: PAD_X as i8,
+            top: 4,
+            bottom: 18,
+        })
+        .show(ui, |ui| {
+            let body_w = ui.available_width();
+            ui.set_width(body_w);
 
-    // 6. Top Cast Strip
-    if !state.item.cast.is_empty() {
-        ui.label(
-            egui::RichText::new("Top Cast")
-                .color(theme::TEXT_PRIMARY)
-                .strong()
-                .size(16.0),
-        );
-        ui.add_space(6.0);
-        egui::ScrollArea::horizontal()
-            .id_salt("details_cast_strip")
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
-                    for member in &state.item.cast {
-                        egui::Frame::NONE
-                            .fill(theme::BG_CARD)
-                            .stroke(Stroke::new(1.0, theme::BORDER_CARD))
-                            .corner_radius(CornerRadius::same(12))
-                            .inner_margin(egui::Margin::same(8))
-                            .show(ui, |ui| {
-                                ui.set_width(110.0);
-                                let (p_rect, _) = ui.allocate_exact_size(
-                                    Vec2::new(94.0, 94.0),
-                                    Sense::hover(),
-                                );
-                                let p = ui.painter_at(p_rect);
-                                p.rect_filled(p_rect, CornerRadius::same(8), theme::BG_CW_CARD);
-                                if let Some(tex) = image_cache.get_or_request(
-                                    &member.profile_path,
-                                    rt,
-                                    client,
-                                    tx,
-                                    ui.ctx(),
-                                ) {
-                                    p.image(
-                                        tex,
-                                        p_rect,
-                                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                                        Color32::WHITE,
-                                    );
-                                }
-                                ui.add_space(4.0);
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(&member.name)
-                                            .color(theme::TEXT_PRIMARY)
-                                            .strong()
-                                            .size(12.0),
-                                    )
-                                    .truncate(),
-                                );
-                                if !member.character.is_empty() {
-                                    ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(&member.character)
-                                                .color(theme::TEXT_MUTED)
-                                                .size(11.0),
-                                        )
-                                        .truncate(),
-                                    );
-                                }
-                            });
-                    }
-                });
-            });
-        ui.add_space(12.0);
-    }
-
-    // 7. Where to Watch
-    ui.label(
-        egui::RichText::new(format!("Where to Watch ({})", state.providers.region))
-            .color(theme::TEXT_PRIMARY)
-            .strong()
-            .size(16.0),
-    );
-    ui.add_space(6.0);
-    ui.horizontal_wrapped(|ui| {
-        for prov in state
-            .providers
-            .flatrate
-            .iter()
-            .chain(state.providers.rent.iter())
-            .chain(state.providers.buy.iter())
-        {
-            let label = if prov.provider_type.is_empty() {
-                prov.provider_name.clone()
-            } else {
-                format!("{} - {}", prov.provider_name, prov.provider_type)
-            };
-            if theme::glass_button(ui, &label).clicked() && !prov.link.is_empty() {
-                android_bridge::open_external_url(&prov.link);
-            }
-        }
-    });
-
-    ui.add_space(16.0);
-
-    // 7b. "More in {Genre}" Horizontal 2:3 Poster Shelf (up to 12 non-completed titles)
-    if let Some(genre) = state.primary_genre {
-        let filtered_similar: Vec<&MediaItem> = state
-            .similar_items
-            .iter()
-            .filter(|i| !status_index.is_completed(i.tmdb_id, &i.media_type, &i.imdb_id))
-            .take(12)
-            .collect();
-
-        if state.similar_loading || !filtered_similar.is_empty() {
-            ui.horizontal(|ui| {
+            // 2a. Synopsis (collapsible past ~220 chars)
+            if !state.item.overview.is_empty() {
                 ui.label(
-                    egui::RichText::new(format!("More in {}", genre.label()))
+                    egui::RichText::new("Synopsis")
                         .color(theme::TEXT_PRIMARY)
                         .strong()
-                        .size(16.0),
+                        .size(15.5),
                 );
-                if state.similar_loading {
-                    ui.add_space(4.0);
-                    ui.spinner();
-                }
-            });
-            ui.add_space(6.0);
+                ui.add_space(4.0);
 
-            if !filtered_similar.is_empty() {
-                let avail_w = ui.available_width();
-                let gap = 10.0;
-                let card_w = ((avail_w - 3.0 * gap) / 3.25).clamp(96.0, 140.0);
+                let long_overview = state.item.overview.chars().count() > SYNOPSIS_COLLAPSE_CHARS;
+                if long_overview && !state.synopsis_expanded {
+                    let mut job = egui::text::LayoutJob::simple(
+                        state.item.overview.clone(),
+                        egui::FontId::proportional(13.0),
+                        theme::TEXT_HERO_EYEBROW,
+                        body_w,
+                    );
+                    job.wrap = egui::text::TextWrapping {
+                        max_rows: 4,
+                        break_anywhere: false,
+                        overflow_character: Some('.'),
+                        ..Default::default()
+                    };
+                    ui.add(egui::Label::new(job).selectable(false));
+                    let more_resp = ui.add(
+                        egui::Label::new(
+                            egui::RichText::new("Read more")
+                                .color(theme::PRIMARY)
+                                .strong()
+                                .size(12.0),
+                        )
+                        .sense(Sense::click()),
+                    );
+                    if more_resp.clicked() {
+                        state.synopsis_expanded = true;
+                    }
+                } else {
+                    ui.label(
+                        egui::RichText::new(&state.item.overview)
+                            .color(theme::TEXT_HERO_EYEBROW)
+                            .size(13.0),
+                    );
+                    if long_overview {
+                        let less_resp = ui.add(
+                            egui::Label::new(
+                                egui::RichText::new("Show less")
+                                    .color(theme::PRIMARY)
+                                    .strong()
+                                    .size(12.0),
+                            )
+                            .sense(Sense::click()),
+                        );
+                        if less_resp.clicked() {
+                            state.synopsis_expanded = false;
+                        }
+                    }
+                }
+
+                // Show any extra genres beyond the first 2 so none are ever overlooked
+                if state.item.genres.len() > 2 {
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        for g in &state.item.genres {
+                            paint_compact_pill(
+                                ui,
+                                g,
+                                theme::BG_CARD,
+                                theme::BORDER_SUBTLE,
+                                theme::TEXT_MUTED,
+                                10.5,
+                                255,
+                            );
+                        }
+                    });
+                }
+
+                ui.add_space(16.0);
+            }
+
+            // 2b. Top Cast Strip (compact horizontal cards, hidden scrollbar)
+            if !state.item.cast.is_empty() {
+                ui.label(
+                    egui::RichText::new("Top Cast")
+                        .color(theme::TEXT_PRIMARY)
+                        .strong()
+                        .size(15.5),
+                );
+                ui.add_space(8.0);
                 egui::ScrollArea::horizontal()
-                    .id_salt("details_more_in_genre_shelf")
+                    .id_salt("details_cast_strip")
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                     .show(ui, |ui| {
-                        ui.horizontal_top(|ui| {
-                            ui.spacing_mut().item_spacing.x = gap;
-                            for similar in filtered_similar {
-                                let lib_status = status_index.status_for(
-                                    similar.tmdb_id,
-                                    &similar.media_type,
-                                    &similar.imdb_id,
-                                );
-                                if let Some(clicked_item) = poster_card::render_shelf_poster_card(
-                                    ui,
-                                    similar,
-                                    card_w,
-                                    lib_status,
-                                    None,
-                                    image_cache,
-                                    rt,
-                                    client,
-                                    tx,
-                                ) {
-                                    action = Some(DetailsAction::OpenDetails(clicked_item));
-                                }
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            for member in &state.item.cast {
+                                render_cast_card(ui, member, image_cache, rt, client, tx);
                             }
                         });
                     });
+                ui.add_space(18.0);
             }
-            ui.add_space(14.0);
-        }
-    }
 
-    // 8. Full Library Editor Card
-    egui::Frame::NONE
-        .fill(theme::BG_ELEVATED)
-        .stroke(Stroke::new(1.0, theme::GOLD_BORDER_SUBTLE))
-        .corner_radius(CornerRadius::same(16))
-        .inner_margin(egui::Margin::same(16))
-        .show(ui, |ui| {
+            // 2c. Where to Watch (NO region bracket; strictly streaming/rent/buy providers)
+            let (streaming_providers, reference_providers) =
+                partition_providers(&state.providers);
+
             ui.label(
-                egui::RichText::new("Library & Progress Editor")
-                    .color(theme::PRIMARY)
+                egui::RichText::new("Where to Watch")
+                    .color(theme::TEXT_PRIMARY)
                     .strong()
-                    .size(16.0),
+                    .size(15.5),
             );
             ui.add_space(8.0);
-
-            // Status pills
-            ui.label(egui::RichText::new("Status").color(theme::TEXT_MUTED).size(12.5));
-            ui.horizontal_wrapped(|ui| {
-                for st in WatchStatus::ALL {
-                    let (bg, border, fg) = theme::status_pill_colors(st);
-                    let active = state.draft.status == st;
-                    let btn = egui::Button::new(
-                        egui::RichText::new(st.as_str())
-                            .color(if active { theme::TEXT_PRIMARY } else { fg })
-                            .strong()
-                            .size(12.5),
-                    )
-                    .fill(if active { bg } else { theme::BG_INPUT })
-                    .stroke(Stroke::new(
-                        if active { 2.0 } else { 1.0 },
-                        if active { theme::PRIMARY } else { border },
-                    ))
-                    .corner_radius(CornerRadius::same(255))
-                    .min_size(Vec2::new(64.0, 36.0));
-                    if ui.add(btn).clicked() {
-                        state.draft.status = st;
-                        if st == WatchStatus::Completed {
-                            state.paused_input.clear();
+            if streaming_providers.is_empty() {
+                ui.label(
+                    egui::RichText::new("No direct streaming links available.")
+                        .color(theme::TEXT_MUTED)
+                        .size(12.0),
+                );
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.spacing_mut().item_spacing.y = 8.0;
+                    for prov in &streaming_providers {
+                        if paint_streaming_provider_pill(ui, prov).clicked()
+                            && !prov.link.is_empty()
+                        {
+                            android_bridge::open_external_url(&prov.link);
                         }
-                        state.draft.clamp_progress();
                     }
+                });
+            }
+
+            // 2d. Decoupled References & Reviews row (IMDb Reference, Rotten Tomatoes Reviews)
+            if !reference_providers.is_empty() {
+                ui.add_space(14.0);
+                ui.label(
+                    egui::RichText::new("References & Reviews")
+                        .color(theme::TEXT_HERO_EYEBROW)
+                        .strong()
+                        .size(12.5),
+                );
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    for prov in &reference_providers {
+                        if paint_reference_pill(ui, prov).clicked() && !prov.link.is_empty() {
+                            android_bridge::open_external_url(&prov.link);
+                        }
+                    }
+                });
+            }
+
+            ui.add_space(18.0);
+
+            // 2e. "More in {Genre}" Horizontal 2:3 Poster Shelf (matches Discover identically)
+            if let Some(genre) = state.primary_genre {
+                let filtered_similar: Vec<&MediaItem> = state
+                    .similar_items
+                    .iter()
+                    .filter(|i| !status_index.is_completed(i.tmdb_id, &i.media_type, &i.imdb_id))
+                    .take(12)
+                    .collect();
+
+                if state.similar_loading || !filtered_similar.is_empty() {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!("More in {}", genre.label()))
+                                .color(theme::TEXT_PRIMARY)
+                                .strong()
+                                .size(15.5),
+                        );
+                        if state.similar_loading {
+                            ui.add_space(4.0);
+                            ui.add(egui::Spinner::new().size(13.0));
+                        }
+                    });
+                    ui.add_space(8.0);
+
+                    if !filtered_similar.is_empty() {
+                        let gap = 10.0;
+                        let card_w = ((body_w - 3.0 * gap) / 3.25).clamp(96.0, 140.0);
+                        egui::ScrollArea::horizontal()
+                            .id_salt("details_more_in_genre_shelf")
+                            .scroll_bar_visibility(
+                                egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                            )
+                            .show(ui, |ui| {
+                                ui.horizontal_top(|ui| {
+                                    ui.spacing_mut().item_spacing.x = gap;
+                                    for similar in filtered_similar {
+                                        let lib_status = status_index.status_for(
+                                            similar.tmdb_id,
+                                            &similar.media_type,
+                                            &similar.imdb_id,
+                                        );
+                                        if let Some(clicked_item) =
+                                            poster_card::render_shelf_poster_card(
+                                                ui,
+                                                similar,
+                                                card_w,
+                                                lib_status,
+                                                None,
+                                                image_cache,
+                                                rt,
+                                                client,
+                                                tx,
+                                            )
+                                        {
+                                            action = Some(DetailsAction::OpenDetails(clicked_item));
+                                        }
+                                    }
+                                });
+                            });
+                    }
+                    ui.add_space(18.0);
                 }
-            });
+            }
 
-            ui.add_space(10.0);
+            // 2f. Unified Library & Progress Editor Card (single minimal #12151D container)
+            egui::Frame::NONE
+                .fill(theme::BG_CARD)
+                .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+                .corner_radius(CornerRadius::same(14))
+                .inner_margin(egui::Margin::same(14))
+                .show(ui, |ui| {
+                    let ed_w = ui.available_width();
+                    ui.set_width(ed_w);
 
-            // Personal rating (0..=10)
-            ui.label(
-                egui::RichText::new(format!("Personal Rating: {}/10", state.draft.personal_rating))
-                    .color(theme::TEXT_MUTED)
-                    .size(12.5),
-            );
-            ui.horizontal_wrapped(|ui| {
-                for r in 0..=10i64 {
-                    let selected = state.draft.personal_rating == r;
-                    let btn = egui::Button::new(
-                        egui::RichText::new(if r == 0 { "-".into() } else { r.to_string() })
-                            .color(if selected {
+                    ui.label(
+                        egui::RichText::new("Library & Progress Editor")
+                            .color(theme::TEXT_PRIMARY)
+                            .strong()
+                            .size(14.5),
+                    );
+                    ui.add_space(10.0);
+
+                    // Status Pills (compact 28dp height with colored status dots)
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        for st in WatchStatus::ALL {
+                            let active = state.draft.status == st;
+                            if paint_editor_status_pill(ui, st, active).clicked() {
+                                state.draft.status = st;
+                                if st == WatchStatus::Completed {
+                                    state.paused_input.clear();
+                                }
+                                state.draft.clamp_progress();
+                            }
+                        }
+                    });
+
+                    ui.add_space(12.0);
+
+                    // Episode / Season Progress (Web Series & Anime only)
+                    if state.draft.is_episodic() {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.spacing_mut().item_spacing.y = 6.0;
+
+                            ui.label(
+                                egui::RichText::new("Season")
+                                    .color(theme::TEXT_MUTED)
+                                    .size(12.0),
+                            );
+                            if paint_stepper_btn(ui, "-").clicked()
+                                && state.draft.current_season > 1
+                            {
+                                state.draft.current_season -= 1;
+                                state.draft.clamp_progress();
+                            }
+                            ui.label(
+                                egui::RichText::new(format!("S{}", state.draft.current_season))
+                                    .color(theme::TEXT_PRIMARY)
+                                    .strong()
+                                    .size(13.0),
+                            );
+                            if paint_stepper_btn(ui, "+").clicked() {
+                                state.draft.current_season += 1;
+                                state.draft.clamp_progress();
+                            }
+
+                            ui.add_space(6.0);
+                            ui.label(
+                                egui::RichText::new("Ep")
+                                    .color(theme::TEXT_MUTED)
+                                    .size(12.0),
+                            );
+                            if paint_stepper_btn(ui, "-").clicked()
+                                && state.draft.current_episode > 0
+                            {
+                                state.draft.current_episode -= 1;
+                                state.draft.clamp_progress();
+                            }
+                            let max_ep = state.draft.episodes_in_current_season();
+                            let ep_txt = if max_ep > 0 {
+                                format!("{}/{}", state.draft.current_episode, max_ep)
+                            } else {
+                                format!("{}", state.draft.current_episode)
+                            };
+                            ui.label(
+                                egui::RichText::new(ep_txt)
+                                    .color(theme::TEXT_PRIMARY)
+                                    .strong()
+                                    .size(13.0),
+                            );
+                            if paint_stepper_btn(ui, "+").clicked() {
+                                state.draft.current_episode += 1;
+                                state.draft.clamp_progress();
+                            }
+
+                            let plus_ep_btn = egui::Button::new(
+                                egui::RichText::new("+1 Ep")
+                                    .color(theme::PRIMARY_TEXT)
+                                    .strong()
+                                    .size(11.5),
+                            )
+                            .fill(theme::PRIMARY)
+                            .stroke(Stroke::new(1.0, theme::PRIMARY_HOVER))
+                            .corner_radius(CornerRadius::same(255))
+                            .min_size(Vec2::new(50.0, 26.0));
+                            if ui.add(plus_ep_btn).clicked() {
+                                state.draft.increment_episode();
+                                state.paused_input.clear();
+                            }
+                        });
+                        ui.add_space(12.0);
+                    }
+
+                    // Personal Rating (0..=10) — single crisp row of 11 even mini tiles
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        ui.label(
+                            egui::RichText::new("Personal Rating:")
+                                .color(theme::TEXT_MUTED)
+                                .size(12.0),
+                        );
+                        ui.label(
+                            egui::RichText::new(format!("{}/10", state.draft.personal_rating))
+                                .color(theme::PRIMARY)
+                                .strong()
+                                .size(12.0),
+                        );
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        let gap = 4.0;
+                        ui.spacing_mut().item_spacing.x = gap;
+                        let tile_w = ((ed_w - 10.0 * gap) / 11.0).floor().max(20.0);
+                        let tile_h = 28.0;
+                        for r in 0..=10i64 {
+                            let selected = state.draft.personal_rating == r;
+                            let (t_rect, t_resp) =
+                                ui.allocate_exact_size(Vec2::new(tile_w, tile_h), Sense::click());
+                            let bg = if selected {
+                                theme::PRIMARY
+                            } else if t_resp.hovered() {
+                                theme::BG_CARD_HOVER
+                            } else {
+                                INPUT_BG
+                            };
+                            let border = if selected {
+                                theme::PRIMARY_HOVER
+                            } else {
+                                theme::BORDER_SUBTLE
+                            };
+                            let fg = if selected {
                                 theme::PRIMARY_TEXT
                             } else {
                                 theme::TEXT_PRIMARY
-                            })
-                            .strong()
-                            .size(12.0),
-                    )
-                    .fill(if selected {
-                        theme::PRIMARY
-                    } else {
-                        theme::BG_INPUT
-                    })
-                    .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
-                    .corner_radius(CornerRadius::same(8))
-                    .min_size(Vec2::new(34.0, 34.0));
-                    if ui.add(btn).clicked() {
-                        state.draft.personal_rating = r;
-                    }
-                }
-            });
-
-            ui.add_space(10.0);
-
-            // Season & Episode steppers (for episodic items)
-            if state.draft.is_episodic() {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(egui::RichText::new("Season").color(theme::TEXT_MUTED));
-                    if ui.button(" - ").clicked() && state.draft.current_season > 1 {
-                        state.draft.current_season -= 1;
-                        state.draft.clamp_progress();
-                    }
-                    ui.label(
-                        egui::RichText::new(format!("S{}", state.draft.current_season))
-                            .strong()
-                            .size(15.0),
-                    );
-                    if ui.button(" + ").clicked() {
-                        state.draft.current_season += 1;
-                        state.draft.clamp_progress();
-                    }
+                            };
+                            ui.painter().rect_filled(t_rect, CornerRadius::same(6), bg);
+                            ui.painter().rect_stroke(
+                                t_rect,
+                                CornerRadius::same(6),
+                                Stroke::new(1.0, border),
+                                egui::StrokeKind::Inside,
+                            );
+                            let txt = if r == 0 { "-".to_string() } else { r.to_string() };
+                            ui.painter().text(
+                                t_rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                txt,
+                                egui::FontId::proportional(11.5),
+                                fg,
+                            );
+                            if t_resp.clicked() {
+                                state.draft.personal_rating = r;
+                            }
+                        }
+                    });
 
                     ui.add_space(12.0);
-                    ui.label(egui::RichText::new("Episode").color(theme::TEXT_MUTED));
-                    if ui.button(" - ").clicked() && state.draft.current_episode > 0 {
-                        state.draft.current_episode -= 1;
-                        state.draft.clamp_progress();
-                    }
-                    let max_ep = state.draft.episodes_in_current_season();
-                    let ep_txt = if max_ep > 0 {
-                        format!("Ep {}/{}", state.draft.current_episode, max_ep)
-                    } else {
-                        format!("Ep {}", state.draft.current_episode)
-                    };
-                    ui.label(egui::RichText::new(ep_txt).strong().size(15.0));
-                    if ui.button(" + ").clicked() {
-                        state.draft.current_episode += 1;
-                        state.draft.clamp_progress();
-                    }
 
-                    if theme::gold_button(ui, "+1 Ep").clicked() {
-                        state.draft.increment_episode();
-                        state.paused_input.clear();
-                    }
+                    // Paused At Row (clock outline icon + label + input + Clear button)
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let (clk_r, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                        theme::paint_clock_outline_icon(ui.painter(), clk_r, theme::TEXT_MUTED);
+                        ui.label(
+                            egui::RichText::new("Paused At")
+                                .color(theme::TEXT_MUTED)
+                                .size(12.0),
+                        );
+
+                        let input_w = (ui.available_width() - 56.0).clamp(72.0, 140.0);
+                        egui::Frame::NONE
+                            .fill(INPUT_BG)
+                            .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(egui::Margin::symmetric(8, 5))
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut state.paused_input)
+                                        .hint_text(
+                                            egui::RichText::new("24:15")
+                                                .color(theme::TEXT_MUTED)
+                                                .size(12.0),
+                                        )
+                                        .text_color(theme::TEXT_PRIMARY)
+                                        .frame(egui::Frame::NONE)
+                                        .font(egui::FontId::proportional(12.0))
+                                        .desired_width((input_w - 16.0).max(52.0)),
+                                );
+                            });
+
+                        let clr_btn = egui::Button::new(
+                            egui::RichText::new("Clear")
+                                .color(theme::TEXT_MUTED)
+                                .size(11.5),
+                        )
+                        .fill(INPUT_BG)
+                        .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+                        .corner_radius(CornerRadius::same(8))
+                        .min_size(Vec2::new(48.0, 26.0));
+                        if ui.add(clr_btn).clicked() {
+                            state.paused_input.clear();
+                            state.draft.paused_at_seconds = 0;
+                        }
+                    });
+
+                    ui.add_space(12.0);
+
+                    // Notes Field
+                    ui.label(
+                        egui::RichText::new("Notes")
+                            .color(theme::TEXT_MUTED)
+                            .size(12.0),
+                    );
+                    ui.add_space(5.0);
+                    egui::Frame::NONE
+                        .fill(INPUT_BG)
+                        .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(egui::Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::multiline(&mut state.draft.personal_notes)
+                                    .hint_text(
+                                        egui::RichText::new(
+                                            "Write personal thoughts, rewatch notes, or timestamps...",
+                                        )
+                                        .color(theme::TEXT_MUTED)
+                                        .size(12.5),
+                                    )
+                                    .text_color(theme::TEXT_PRIMARY)
+                                    .frame(egui::Frame::NONE)
+                                    .desired_rows(3)
+                                    .desired_width(ui.available_width()),
+                            );
+                        });
+
+                    ui.add_space(14.0);
+
+                    // Bottom Action Row
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        let save_label = if state.in_library {
+                            "Save Changes"
+                        } else {
+                            "Add to Library"
+                        };
+                        let save_btn = egui::Button::new(
+                            egui::RichText::new(save_label)
+                                .color(theme::PRIMARY_TEXT)
+                                .strong()
+                                .size(13.0),
+                        )
+                        .fill(theme::PRIMARY)
+                        .stroke(Stroke::new(1.0, theme::PRIMARY_HOVER))
+                        .corner_radius(CornerRadius::same(255))
+                        .min_size(Vec2::new(136.0, 38.0));
+                        if ui.add(save_btn).clicked() {
+                            if let Some(secs) = parse_duration_seconds(&state.paused_input) {
+                                state.draft.paused_at_seconds = secs;
+                            }
+                            state.draft.date_updated = now_timestamp();
+                            state.draft.clamp_progress();
+                            action = Some(DetailsAction::SaveEntry(state.draft.clone()));
+                        }
+
+                        if state.in_library {
+                            let rem_btn = egui::Button::new(
+                                egui::RichText::new("Remove")
+                                    .color(theme::TEXT_DANGER)
+                                    .strong()
+                                    .size(13.0),
+                            )
+                            .fill(Color32::from_rgba_unmultiplied(56, 20, 24, 175))
+                            .stroke(Stroke::new(1.0, theme::TEXT_DANGER))
+                            .corner_radius(CornerRadius::same(255))
+                            .min_size(Vec2::new(88.0, 38.0));
+                            if ui.add(rem_btn).clicked() {
+                                action = Some(DetailsAction::RemoveEntry(state.draft.clone()));
+                            }
+                        }
+                    });
                 });
-                ui.add_space(8.0);
-            }
-
-            // Pause timestamp input (MM:SS or HH:MM:SS)
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new("Paused At (MM:SS / HH:MM:SS):")
-                        .color(theme::TEXT_MUTED)
-                        .size(12.5),
-                );
-                ui.add(
-                    egui::TextEdit::singleline(&mut state.paused_input)
-                        .hint_text("e.g. 24:15")
-                        .desired_width(110.0),
-                );
-                if ui.button("Clear").clicked() {
-                    state.paused_input.clear();
-                    state.draft.paused_at_seconds = 0;
-                }
-            });
-
-            ui.add_space(8.0);
-            ui.label(egui::RichText::new("Notes").color(theme::TEXT_MUTED).size(12.5));
-            ui.add(
-                egui::TextEdit::multiline(&mut state.draft.personal_notes)
-                    .hint_text("Write personal thoughts, rewatch notes, or timestamps...")
-                    .desired_rows(3)
-                    .desired_width(ui.available_width()),
-            );
-
-            ui.add_space(12.0);
-            ui.horizontal_wrapped(|ui| {
-                let save_label = if state.in_library {
-                    "Save Changes"
-                } else {
-                    "Add to Library"
-                };
-                if theme::gold_button(ui, save_label).clicked() {
-                    if let Some(secs) = parse_duration_seconds(&state.paused_input) {
-                        state.draft.paused_at_seconds = secs;
-                    }
-                    state.draft.date_updated = now_timestamp();
-                    state.draft.clamp_progress();
-                    action = Some(DetailsAction::SaveEntry(state.draft.clone()));
-                }
-
-                if state.in_library {
-                    let rem_btn = egui::Button::new(
-                        egui::RichText::new("Remove")
-                            .color(theme::TEXT_DANGER)
-                            .strong()
-                            .size(14.0),
-                    )
-                    .fill(Color32::from_rgb(45, 20, 26))
-                    .stroke(Stroke::new(1.0, theme::TEXT_DANGER))
-                    .corner_radius(CornerRadius::same(255))
-                    .min_size(Vec2::new(96.0, 40.0));
-                    if ui.add(rem_btn).clicked() {
-                        action = Some(DetailsAction::RemoveEntry(state.draft.clone()));
-                    }
-                }
-            });
         });
 
     action
+}
+
+fn estimate_info_column_height(painter: &egui::Painter, item: &MediaItem, info_w: f32) -> f32 {
+    let mut h = 18.0 + 4.0; // category badge pill + gap
+    let mut title_job = egui::text::LayoutJob::simple(
+        item.title.clone(),
+        egui::FontId::proportional(19.5),
+        theme::TEXT_PRIMARY,
+        info_w,
+    );
+    title_job.wrap = egui::text::TextWrapping {
+        max_rows: 3,
+        break_anywhere: false,
+        overflow_character: Some('.'),
+        ..Default::default()
+    };
+    h += painter.layout_job(title_job).size().y + 4.0;
+
+    if !item.tagline.is_empty() {
+        let mut tag_job = egui::text::LayoutJob::simple(
+            item.tagline.clone(),
+            egui::FontId::proportional(11.5),
+            theme::TEXT_HERO_EYEBROW,
+            info_w,
+        );
+        tag_job.wrap = egui::text::TextWrapping {
+            max_rows: 2,
+            break_anywhere: false,
+            overflow_character: Some('.'),
+            ..Default::default()
+        };
+        h += painter.layout_job(tag_job).size().y + 4.0;
+    }
+
+    h += 18.0; // metadata line
+    if item.imdb_rating > 0.0
+        || !item.rotten_tomatoes_rating.is_empty()
+        || !item.metacritic_rating.is_empty()
+        || item.tmdb_rating > 0.0
+    {
+        h += 22.0; // ratings strip
+    }
+    if !item.trailer_url.is_empty() {
+        h += 40.0; // Watch Trailer CTA
+    }
+    h
+}
+
+fn paint_details_backdrop_scrim(painter: &egui::Painter, rect: Rect) {
+    // Top subtle vignette -> vivid upper-mid scene -> smooth ramp into solid #080A0F at bottom
+    let stops: &[(f32, u8)] = &[
+        (0.00, 95),
+        (0.22, 20),
+        (0.48, 65),
+        (0.72, 200),
+        (0.90, 245),
+        (1.00, 255),
+    ];
+    let mut mesh = epaint::Mesh::default();
+    for &(t, a) in stops {
+        let y = rect.min.y + rect.height() * t;
+        let c = Color32::from_rgba_unmultiplied(8, 10, 15, a);
+        mesh.colored_vertex(Pos2::new(rect.min.x, y), c);
+        mesh.colored_vertex(Pos2::new(rect.max.x, y), c);
+    }
+    for i in 0..(stops.len().saturating_sub(1) as u32) {
+        let base = i * 2;
+        mesh.add_triangle(base, base + 1, base + 2);
+        mesh.add_triangle(base + 1, base + 3, base + 2);
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+fn paint_compact_pill(
+    ui: &mut egui::Ui,
+    text: &str,
+    bg: Color32,
+    border: Color32,
+    fg: Color32,
+    font_size: f32,
+    rounding: u8,
+) {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), egui::FontId::proportional(font_size), fg);
+    let size = Vec2::new(galley.size().x + 12.0, (galley.size().y + 5.0).max(17.0));
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(rounding), bg);
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(rounding),
+        Stroke::new(1.0, border),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().galley(
+        Pos2::new(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        fg,
+    );
+}
+
+fn paint_watch_trailer_pill(ui: &mut egui::Ui) -> egui::Response {
+    let galley = ui.painter().layout_no_wrap(
+        "Watch Trailer".to_string(),
+        egui::FontId::proportional(12.5),
+        theme::PRIMARY_TEXT,
+    );
+    let icon_w = 10.0;
+    let gap = 6.0;
+    let w = galley.size().x + icon_w + gap + 28.0;
+    let h = 34.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
+    let bg = if resp.hovered() {
+        theme::PRIMARY_HOVER
+    } else {
+        theme::PRIMARY
+    };
+    let rounding = CornerRadius::same(255);
+    ui.painter().rect_filled(rect, rounding, bg);
+    ui.painter().rect_stroke(
+        rect,
+        rounding,
+        Stroke::new(1.0, theme::PRIMARY_HOVER),
+        egui::StrokeKind::Inside,
+    );
+    let start_x = rect.center().x - (icon_w + gap + galley.size().x) * 0.5;
+    let tri_rect = Rect::from_center_size(
+        Pos2::new(start_x + icon_w * 0.5, rect.center().y),
+        Vec2::splat(icon_w),
+    );
+    theme::paint_play_triangle(ui.painter(), tri_rect, theme::PRIMARY_TEXT);
+    ui.painter().galley(
+        Pos2::new(start_x + icon_w + gap, rect.center().y - galley.size().y * 0.5),
+        galley,
+        theme::PRIMARY_TEXT,
+    );
+    resp
+}
+
+fn render_cast_card(
+    ui: &mut egui::Ui,
+    member: &crate::models::CastMember,
+    image_cache: &mut ImageCache,
+    rt: &tokio::runtime::Handle,
+    client: &reqwest::Client,
+    tx: &tokio::sync::mpsc::UnboundedSender<AppEvent>,
+) {
+    let card_w = 148.0;
+    let card_h = 54.0;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::hover());
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(10), theme::BG_CARD);
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(10),
+        Stroke::new(1.0, theme::BORDER_SUBTLE),
+        egui::StrokeKind::Inside,
+    );
+
+    let portrait_rect = Rect::from_min_size(rect.min + Vec2::new(7.0, 7.0), Vec2::splat(40.0));
+    let p_rounding = CornerRadius::same(8);
+    let pp = ui.painter_at(portrait_rect);
+    theme::paint_placeholder_gradient(&pp, portrait_rect, p_rounding);
+    if !member.profile_path.is_empty()
+        && let Some((tex, tex_size)) =
+            image_cache.get_or_request_sized(&member.profile_path, rt, client, tx, ui.ctx())
+    {
+        theme::paint_rounded_image_aspect_fill(ui, portrait_rect, p_rounding, tex, tex_size);
+    } else {
+        let initials: String = member
+            .name
+            .split_whitespace()
+            .take(2)
+            .filter_map(|w| w.chars().next())
+            .collect();
+        pp.text(
+            portrait_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            if initials.is_empty() { "?" } else { &initials },
+            egui::FontId::proportional(13.0),
+            theme::TEXT_MUTED,
+        );
+    }
+
+    let text_left = portrait_rect.max.x + 8.0;
+    let text_w = (rect.max.x - 8.0 - text_left).max(40.0);
+    let mut name_job = egui::text::LayoutJob::simple(
+        member.name.clone(),
+        egui::FontId::proportional(12.0),
+        theme::TEXT_PRIMARY,
+        text_w,
+    );
+    name_job.wrap = egui::text::TextWrapping::truncate_at_width(text_w);
+    let name_g = ui.painter().layout_job(name_job);
+    let text_cy = rect.center().y;
+
+    if member.character.is_empty() {
+        ui.painter().galley(
+            Pos2::new(text_left, text_cy - name_g.size().y * 0.5),
+            name_g,
+            theme::TEXT_PRIMARY,
+        );
+    } else {
+        let mut char_job = egui::text::LayoutJob::simple(
+            member.character.clone(),
+            egui::FontId::proportional(10.5),
+            theme::TEXT_MUTED,
+            text_w,
+        );
+        char_job.wrap = egui::text::TextWrapping::truncate_at_width(text_w);
+        let char_g = ui.painter().layout_job(char_job);
+        let total_h = name_g.size().y + 2.0 + char_g.size().y;
+        let top_y = text_cy - total_h * 0.5;
+        ui.painter()
+            .galley(Pos2::new(text_left, top_y), name_g.clone(), theme::TEXT_PRIMARY);
+        ui.painter().galley(
+            Pos2::new(text_left, top_y + name_g.size().y + 2.0),
+            char_g,
+            theme::TEXT_MUTED,
+        );
+    }
+}
+
+fn streaming_monogram_colors(name: &str) -> (Color32, Color32) {
+    let lower = name.to_ascii_lowercase();
+    if lower.starts_with("net") {
+        (Color32::from_rgb(92, 24, 30), Color32::from_rgb(252, 165, 165))
+    } else if lower.starts_with("vid") {
+        (Color32::from_rgb(22, 52, 96), Color32::from_rgb(147, 197, 253))
+    } else {
+        let hash = lower
+            .bytes()
+            .fold(0u32, |acc, b| acc.wrapping_mul(31).wrapping_add(u32::from(b)));
+        match hash % 3 {
+            0 => (Color32::from_rgb(56, 32, 92), Color32::from_rgb(216, 180, 254)),
+            1 => (Color32::from_rgb(19, 72, 68), Color32::from_rgb(94, 234, 212)),
+            _ => (Color32::from_rgb(38, 44, 88), Color32::from_rgb(165, 180, 252)),
+        }
+    }
+}
+
+fn paint_streaming_provider_pill(ui: &mut egui::Ui, prov: &WatchProvider) -> egui::Response {
+    let name_g = ui.painter().layout_no_wrap(
+        prov.provider_name.clone(),
+        egui::FontId::proportional(12.0),
+        theme::TEXT_PRIMARY,
+    );
+    let has_type = !prov.provider_type.is_empty();
+    let type_g = has_type.then(|| {
+        ui.painter().layout_no_wrap(
+            prov.provider_type.clone(),
+            egui::FontId::proportional(11.0),
+            theme::TEXT_MUTED,
+        )
+    });
+    let mono_sz = 20.0;
+    let extra_w = type_g.as_ref().map_or(0.0, |g| 10.0 + g.size().x);
+    let w = 8.0 + mono_sz + 8.0 + name_g.size().x + extra_w + 10.0;
+    let h = 34.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
+
+    let border = if resp.hovered() {
+        theme::GOLD_BORDER_SUBTLE
+    } else {
+        theme::BORDER_SUBTLE
+    };
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(8), theme::BG_CARD);
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(8),
+        Stroke::new(1.0, border),
+        egui::StrokeKind::Inside,
+    );
+
+    let mono_rect = Rect::from_center_size(
+        Pos2::new(rect.min.x + 8.0 + mono_sz * 0.5, rect.center().y),
+        Vec2::splat(mono_sz),
+    );
+    let (mbg, mfg) = streaming_monogram_colors(&prov.provider_name);
+    ui.painter()
+        .rect_filled(mono_rect, CornerRadius::same(5), mbg);
+    let ch = prov
+        .provider_name
+        .chars()
+        .next()
+        .map(|c| c.to_ascii_uppercase().to_string())
+        .unwrap_or_else(|| "?".to_string());
+    ui.painter().text(
+        mono_rect.center(),
+        egui::Align2::CENTER_CENTER,
+        ch,
+        egui::FontId::proportional(11.0),
+        mfg,
+    );
+
+    let mut x = mono_rect.max.x + 8.0;
+    let name_w = name_g.size().x;
+    ui.painter().galley(
+        Pos2::new(x, rect.center().y - name_g.size().y * 0.5),
+        name_g,
+        theme::TEXT_PRIMARY,
+    );
+    x += name_w;
+    if let Some(tg) = type_g {
+        ui.painter()
+            .circle_filled(Pos2::new(x + 5.0, rect.center().y + 0.5), 1.3, theme::TEXT_MUTED);
+        ui.painter().galley(
+            Pos2::new(x + 10.0, rect.center().y - tg.size().y * 0.5),
+            tg,
+            theme::TEXT_MUTED,
+        );
+    }
+    resp
+}
+
+fn paint_reference_pill(ui: &mut egui::Ui, prov: &WatchProvider) -> egui::Response {
+    let lower = prov.provider_name.to_ascii_lowercase();
+    let is_imdb = lower == "imdb" || lower.starts_with("imdb ");
+    let is_rt = lower.contains("rotten tomatoes");
+    let display = if is_imdb {
+        "IMDb Reference".to_string()
+    } else if is_rt {
+        "Rotten Tomatoes Reviews".to_string()
+    } else {
+        prov.provider_name.clone()
+    };
+    let galley = ui.painter().layout_no_wrap(
+        display,
+        egui::FontId::proportional(11.5),
+        theme::TEXT_HERO_EYEBROW,
+    );
+    let lead_w = if is_imdb { 28.0 } else if is_rt { 14.0 } else { 0.0 };
+    let lead_gap = if lead_w > 0.0 { 6.0 } else { 0.0 };
+    let link_w = 11.0;
+    let w = 9.0 + lead_w + lead_gap + galley.size().x + 6.0 + link_w + 9.0;
+    let h = 30.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
+
+    let border = if resp.hovered() {
+        theme::GOLD_BORDER_SUBTLE
+    } else {
+        theme::BORDER_SUBTLE
+    };
+    ui.painter().rect_filled(
+        rect,
+        CornerRadius::same(8),
+        Color32::from_rgb(14, 17, 23),
+    );
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(8),
+        Stroke::new(1.0, border),
+        egui::StrokeKind::Inside,
+    );
+
+    let mut x = rect.min.x + 9.0;
+    if is_imdb {
+        let badge_r = Rect::from_center_size(
+            Pos2::new(x + 14.0, rect.center().y),
+            Vec2::new(28.0, 15.0),
+        );
+        ui.painter()
+            .rect_filled(badge_r, CornerRadius::same(4), theme::PRIMARY);
+        ui.painter().text(
+            badge_r.center(),
+            egui::Align2::CENTER_CENTER,
+            "IMDb",
+            egui::FontId::proportional(8.5),
+            theme::PRIMARY_TEXT,
+        );
+        x += lead_w + lead_gap;
+    } else if is_rt {
+        let tr = Rect::from_center_size(
+            Pos2::new(x + 7.0, rect.center().y),
+            Vec2::splat(13.0),
+        );
+        theme::paint_tomato_dot_icon(ui.painter(), tr);
+        x += lead_w + lead_gap;
+    }
+
+    let gw = galley.size().x;
+    ui.painter().galley(
+        Pos2::new(x, rect.center().y - galley.size().y * 0.5),
+        galley,
+        theme::TEXT_HERO_EYEBROW,
+    );
+    let icon_r = Rect::from_center_size(
+        Pos2::new(x + gw + 6.0 + link_w * 0.5, rect.center().y),
+        Vec2::splat(link_w),
+    );
+    theme::paint_external_link_icon(ui.painter(), icon_r, theme::TEXT_MUTED);
+    resp
+}
+
+fn paint_editor_status_pill(
+    ui: &mut egui::Ui,
+    status: WatchStatus,
+    active: bool,
+) -> egui::Response {
+    let (pill_bg, pill_border, pill_fg) = theme::status_pill_colors(status);
+    let dot_c = theme::status_dot_color(status);
+    let fg = if active {
+        pill_fg
+    } else {
+        theme::TEXT_MUTED
+    };
+    let galley = ui.painter().layout_no_wrap(
+        status.as_str().to_string(),
+        egui::FontId::proportional(11.5),
+        fg,
+    );
+    let w = 10.0 + 7.0 + 5.0 + galley.size().x + 11.0;
+    let h = 28.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
+
+    let bg = if active {
+        pill_bg
+    } else if resp.hovered() {
+        theme::BG_CARD_HOVER
+    } else {
+        INPUT_BG
+    };
+    let border = if active {
+        pill_border
+    } else {
+        theme::BORDER_SUBTLE
+    };
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(255), bg);
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(255),
+        Stroke::new(if active { 1.4 } else { 1.0 }, border),
+        egui::StrokeKind::Inside,
+    );
+    let dot_center = Pos2::new(rect.min.x + 13.0, rect.center().y);
+    ui.painter().circle_filled(dot_center, 3.2, dot_c);
+    ui.painter().galley(
+        Pos2::new(dot_center.x + 8.0, rect.center().y - galley.size().y * 0.5),
+        galley,
+        fg,
+    );
+    resp
+}
+
+fn paint_stepper_btn(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(26.0, 26.0), Sense::click());
+    let bg = if resp.hovered() {
+        theme::BG_CARD_HOVER
+    } else {
+        INPUT_BG
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(6), bg);
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(6),
+        Stroke::new(1.0, theme::BORDER_SUBTLE),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        egui::FontId::proportional(13.0),
+        theme::TEXT_PRIMARY,
+    );
+    resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_prov(name: &str, kind: &str) -> WatchProvider {
+        WatchProvider {
+            provider_name: name.to_string(),
+            logo_path: String::new(),
+            provider_type: kind.to_string(),
+            link: "https://example.com".to_string(),
+        }
+    }
+
+    #[test]
+    fn is_reference_provider_classifies_links_accurately() {
+        assert!(is_reference_provider(&mk_prov("IMDb", "Reference")));
+        assert!(is_reference_provider(&mk_prov("IMDb Page", "Info")));
+        assert!(is_reference_provider(&mk_prov("Rotten Tomatoes", "Reviews")));
+        assert!(!is_reference_provider(&mk_prov("Net11", "Web Stream")));
+        assert!(!is_reference_provider(&mk_prov("Vidbox", "Web Stream")));
+        assert!(!is_reference_provider(&mk_prov("Netflix", "Subscription")));
+        assert!(!is_reference_provider(&mk_prov("Anikoto", "Web Stream")));
+    }
+
+    #[test]
+    fn partition_providers_keeps_streaming_and_references_disjoint() {
+        let providers = WatchProvidersResult {
+            region: "US".to_string(),
+            tmdb_link: String::new(),
+            flatrate: vec![
+                mk_prov("Net11", "Web Stream"),
+                mk_prov("IMDb", "Reference"),
+            ],
+            rent: vec![mk_prov("Vidbox", "Web Stream")],
+            buy: vec![mk_prov("Rotten Tomatoes", "Reviews")],
+        };
+        let (streaming, refs) = partition_providers(&providers);
+        assert_eq!(streaming.len(), 2);
+        assert_eq!(refs.len(), 2);
+        assert_eq!(streaming[0].provider_name, "Net11");
+        assert_eq!(streaming[1].provider_name, "Vidbox");
+        assert_eq!(refs[0].provider_name, "IMDb");
+        assert_eq!(refs[1].provider_name, "Rotten Tomatoes");
+    }
 }

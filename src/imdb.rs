@@ -98,19 +98,20 @@ pub fn build_suggestion_url(query: &str) -> Option<String> {
     ))
 }
 
-/// Query the keyless IMDb Public Suggestion JSON endpoint, filtering to `tt*` titles and hydrating
-/// cached SQLite IMDb ratings when present.
-pub async fn search_suggestions(
+/// Query the keyless IMDb Public Suggestion JSON endpoint with an explicit request timeout,
+/// filtering to `tt*` titles and hydrating cached SQLite IMDb ratings when present.
+pub async fn search_suggestions_with_timeout(
     client: &Client,
     db: Option<&Database>,
     query: &str,
+    timeout: std::time::Duration,
 ) -> Result<Vec<MediaItem>, ImdbError> {
     let Some(url) = build_suggestion_url(query) else {
         return Ok(Vec::new());
     };
 
     log::info!("[IMDb] GET {url}");
-    let resp = match client.get(&url).send().await {
+    let resp = match client.get(&url).timeout(timeout).send().await {
         Ok(r) => r,
         Err(err) => {
             if err.is_timeout() {
@@ -181,6 +182,15 @@ pub async fn search_suggestions(
     }
 
     Ok(results)
+}
+
+/// Query the keyless IMDb Public Suggestion JSON endpoint using the client's default timeout.
+pub async fn search_suggestions(
+    client: &Client,
+    db: Option<&Database>,
+    query: &str,
+) -> Result<Vec<MediaItem>, ImdbError> {
+    search_suggestions_with_timeout(client, db, query, std::time::Duration::from_secs(15)).await
 }
 
 /// Determine whether `title.ratings.tsv.gz` should be refreshed (empty table or older than 7 days).

@@ -323,6 +323,19 @@ pub fn paint_image_aspect_fill(
     painter.image(tex_id, rect, uv, tint);
 }
 
+/// Paint a texture using aspect-fill with configurable vertical crop bias (`0.0` = top, `0.5` = center).
+pub fn paint_image_aspect_fill_aligned(
+    painter: &egui::Painter,
+    rect: Rect,
+    tex_id: egui::TextureId,
+    tex_size: Vec2,
+    y_bias: f32,
+    tint: Color32,
+) {
+    let uv = aspect_fill_uv_aligned(rect, tex_size, y_bias);
+    painter.image(tex_id, rect, uv, tint);
+}
+
 /// Paint the CineVault circular film-reel logo mark inside `rect`.
 pub fn paint_vault_logo_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
     let s = rect.width().min(rect.height());
@@ -492,6 +505,68 @@ pub fn paint_right_arrow_icon(painter: &egui::Painter, rect: Rect, color: Color3
     painter.line_segment(
         [tip, Pos2::new(c.x + half * 0.20, c.y + half * 0.68)],
         Stroke::new(1.5, color),
+    );
+}
+
+/// Paint a crisp rising trend arrow icon inside `rect`.
+pub fn paint_trend_arrow_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let c = rect.center();
+    let s = rect.width().min(rect.height());
+    let st = Stroke::new(1.5, color);
+    let p0 = Pos2::new(c.x - s * 0.36, c.y + s * 0.22);
+    let p1 = Pos2::new(c.x - s * 0.08, c.y - s * 0.06);
+    let p2 = Pos2::new(c.x + s * 0.08, c.y + s * 0.08);
+    let p3 = Pos2::new(c.x + s * 0.36, c.y - s * 0.24);
+    painter.line_segment([p0, p1], st);
+    painter.line_segment([p1, p2], st);
+    painter.line_segment([p2, p3], st);
+    let arm = s * 0.22;
+    painter.line_segment([p3, Pos2::new(p3.x - arm, p3.y)], st);
+    painter.line_segment([p3, Pos2::new(p3.x, p3.y + arm)], st);
+}
+
+/// Paint a crisp external-link diagonal arrow (up-right) inside `rect`.
+pub fn paint_external_link_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let c = rect.center();
+    let h = rect.width().min(rect.height()) * 0.30;
+    let bl = Pos2::new(c.x - h, c.y + h);
+    let tr = Pos2::new(c.x + h, c.y - h);
+    let arm = rect.width().min(rect.height()) * 0.28;
+    let st = Stroke::new(1.45, color);
+    painter.line_segment([bl, tr], st);
+    painter.line_segment([tr, Pos2::new(tr.x - arm, tr.y)], st);
+    painter.line_segment([tr, Pos2::new(tr.x, tr.y + arm)], st);
+}
+
+/// Paint a crisp small clock outline icon inside `rect`.
+pub fn paint_clock_outline_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let c = rect.center();
+    let r = rect.width().min(rect.height()) * 0.42;
+    painter.circle_stroke(c, r, Stroke::new(1.4, color));
+    let hand_st = Stroke::new(1.35, color);
+    painter.line_segment([c, Pos2::new(c.x, c.y - r * 0.56)], hand_st);
+    painter.line_segment([c, Pos2::new(c.x + r * 0.36, c.y + r * 0.20)], hand_st);
+}
+
+/// Paint a tiny crisp red tomato circle with a green leaf notch on top.
+pub fn paint_tomato_dot_icon(painter: &egui::Painter, rect: Rect) {
+    let c = rect.center();
+    let s = rect.width().min(rect.height());
+    let tomato_red = Color32::from_rgb(225, 73, 73); // #E14949
+    let leaf_green = Color32::from_rgb(52, 211, 153); // #34D399
+    let body_c = Pos2::new(c.x, c.y + s * 0.08);
+    let r = s * 0.36;
+    painter.circle_filled(body_c, r, tomato_red);
+    // Tiny green leaf notch sitting at top of the tomato
+    let leaf_base = Pos2::new(c.x, body_c.y - r * 0.88);
+    let st = Stroke::new((s * 0.14).max(1.2), leaf_green);
+    painter.line_segment(
+        [leaf_base, Pos2::new(c.x - s * 0.20, leaf_base.y - s * 0.14)],
+        st,
+    );
+    painter.line_segment(
+        [leaf_base, Pos2::new(c.x + s * 0.20, leaf_base.y - s * 0.14)],
+        st,
     );
 }
 

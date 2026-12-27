@@ -830,12 +830,11 @@ pub enum AppEvent {
         items: Vec<MediaItem>,
     },
     SearchResults {
+        seq: u64,
         query: String,
         items: Vec<MediaItem>,
-    },
-    AutocompleteResults {
-        query: String,
-        items: Vec<MediaItem>,
+        is_partial: bool,
+        is_done: bool,
     },
     DetailsLoaded {
         item: Box<MediaItem>,

@@ -20,6 +20,10 @@ use crate::ui::discover::{
 };
 use crate::ui::library::{LibraryAction, LibraryState, render_library_view};
 use crate::ui::poster_card::{StatusSheetAction, render_status_bottom_sheet};
+use crate::ui::search_view::{
+    RECENT_SEARCHES_CACHE_KEY, SearchPageAction, SearchPageState, record_recent_search,
+    render_search_body, render_search_header,
+};
 use crate::ui::settings_view::{SettingsAction, render_settings_view};
 use crate::ui::theme;
 use crate::ui::trending_list::{
@@ -63,12 +67,12 @@ pub struct CineVaultApp {
     last_non_settings_tab: ActiveTab,
     trending_list_open: bool,
     background_enabled: bool,
-    global_search_open: bool,
-    focus_global_search: bool,
     discover: DiscoverState,
     trending_list: TrendingListState,
     library_state: LibraryState,
     details: Option<DetailsState>,
+    details_scroll_epoch: u64,
+    details_scroll_to_top: bool,
     status_sheet_item: Option<MediaItem>,
 
     library_entries: Vec<LibraryEntry>,
@@ -76,12 +80,9 @@ pub struct CineVaultApp {
     status_index: LibraryStatusIndex,
     imdb_ratings_count: usize,
 
-    // Global Search Bar (300ms debounced + 8-item autocomplete)
-    search_query: String,
-    search_dirty_at: Option<Instant>,
-    search_dispatched_query: String,
-    autocomplete_items: Vec<MediaItem>,
-    autocomplete_open: bool,
+    // Dedicated Full-Screen Search Page (220ms debounced + progressive + abortable)
+    search_page: SearchPageState,
+    search_task: Option<tokio::task::JoinHandle<()>>,
 
     // Google Drive OAuth & Sync Scheduler
     drive_tokens: Option<GoogleDriveTokens>,
@@ -164,22 +165,19 @@ impl CineVaultApp {
             last_non_settings_tab: ActiveTab::Discover,
             trending_list_open: false,
             background_enabled: start_background_tasks,
-            global_search_open: false,
-            focus_global_search: false,
             discover: DiscoverState::default(),
             trending_list: TrendingListState::default(),
             library_state: LibraryState::default(),
             details: None,
+            details_scroll_epoch: 0,
+            details_scroll_to_top: false,
             status_sheet_item: None,
             library_entries: Vec::new(),
             continue_watching: Vec::new(),
             status_index: LibraryStatusIndex::default(),
             imdb_ratings_count: 0,
-            search_query: String::new(),
-            search_dirty_at: None,
-            search_dispatched_query: String::new(),
-            autocomplete_items: Vec::new(),
-            autocomplete_open: false,
+            search_page: SearchPageState::default(),
+            search_task: None,
             drive_tokens,
             pending_pkce: None,
             is_syncing: false,
@@ -501,28 +499,174 @@ impl CineVaultApp {
         });
     }
 
-    fn spawn_search_fetch(&self, query: String, for_autocomplete: bool, egui_ctx: Option<egui::Context>) {
+    fn load_recent_searches(&mut self) {
+        if self.search_page.recent_loaded {
+            return;
+        }
+        self.search_page.recent_loaded = true;
+        if let Ok(Some(raw)) = self
+            .db
+            .get_discover_cache(RECENT_SEARCHES_CACHE_KEY, i64::MAX / 2)
+            && let Ok(list) = serde_json::from_str::<Vec<String>>(&raw)
+        {
+            self.search_page.recent_searches = list
+                .into_iter()
+                .filter(|s| !s.trim().is_empty())
+                .take(8)
+                .collect();
+        }
+    }
+
+    fn persist_recent_searches(&self) {
+        if let Ok(json) = serde_json::to_string(&self.search_page.recent_searches) {
+            let _ = self
+                .db
+                .set_discover_cache(RECENT_SEARCHES_CACHE_KEY, &json);
+        }
+    }
+
+    fn abort_and_bump_search_seq(&mut self) -> u64 {
+        if let Some(handle) = self.search_task.take() {
+            handle.abort();
+        }
+        self.search_page.active_seq = self.search_page.active_seq.wrapping_add(1);
+        self.search_page.active_seq
+    }
+
+    fn launch_search_query(&mut self, query: String, egui_ctx: Option<egui::Context>) {
+        let trimmed = query.trim().to_string();
+        let seq = self.abort_and_bump_search_seq();
+        if trimmed.is_empty() {
+            self.search_page.local_results.clear();
+            self.search_page.remote_results.clear();
+            self.search_page.is_loading = false;
+            self.search_page.error_message = None;
+            return;
+        }
+
+        // Instant synchronous local results from Discover cache + Library
+        self.search_page.local_results =
+            media_service::search_local_instant(&trimmed, &self.discover.items, &self.library_entries);
+        self.search_page.remote_results.clear();
+        self.search_page.error_message = None;
+
+        if trimmed.len() < 2 {
+            self.search_page.is_loading = false;
+            return;
+        }
+
+        self.search_page.is_loading = true;
         let client = self.client.clone();
         let db = self.db.clone();
         let settings = self.settings.clone();
         let tx = self.event_tx.clone();
+        let handle = self.rt.spawn(async move {
+            media_service::search_media_progressive(
+                client,
+                db,
+                settings,
+                trimmed,
+                tx,
+                seq,
+                egui_ctx,
+            )
+            .await;
+        });
+        self.search_task = Some(handle);
+    }
 
-        self.rt.spawn(async move {
-            let items = media_service::search_media(&client, &db, &settings, &query).await;
-            let ev = if for_autocomplete {
-                AppEvent::AutocompleteResults { query, items }
-            } else {
-                AppEvent::SearchResults { query, items }
-            };
-            let _ = tx.send(ev);
-            if let Some(ctx) = egui_ctx {
+    fn handle_search_page_action(
+        &mut self,
+        act: SearchPageAction,
+        ctx: &egui::Context,
+    ) {
+        match act {
+            SearchPageAction::Back => {
+                self.search_page.open = false;
+                self.search_page.dirty_at = None;
+                self.search_page.is_loading = false;
+                self.abort_and_bump_search_seq();
                 ctx.request_repaint();
             }
-        });
+            SearchPageAction::QueryChanged => {
+                self.search_page.dirty_at = Some(Instant::now());
+                self.search_page.scroll_to_top = true;
+                let trimmed = self.search_page.query.trim().to_string();
+                if trimmed.is_empty() {
+                    self.search_page.dirty_at = None;
+                    self.search_page.local_results.clear();
+                    self.search_page.remote_results.clear();
+                    self.search_page.is_loading = false;
+                    self.search_page.error_message = None;
+                    self.abort_and_bump_search_seq();
+                } else {
+                    // Instant local matches immediately on every keystroke
+                    self.search_page.local_results = media_service::search_local_instant(
+                        &trimmed,
+                        &self.discover.items,
+                        &self.library_entries,
+                    );
+                    if trimmed.len() >= 2 {
+                        self.search_page.is_loading = true;
+                    }
+                    ctx.request_repaint_after(Duration::from_millis(220));
+                }
+            }
+            SearchPageAction::SubmitSearch(q) => {
+                let trimmed = q.trim().to_string();
+                self.search_page.query = trimmed.clone();
+                self.search_page.dirty_at = None;
+                self.search_page.scroll_to_top = true;
+                if !trimmed.is_empty() {
+                    record_recent_search(&mut self.search_page.recent_searches, &trimmed);
+                    self.persist_recent_searches();
+                    self.launch_search_query(trimmed, Some(ctx.clone()));
+                }
+            }
+            SearchPageAction::ClearQuery => {
+                self.search_page.query.clear();
+                self.search_page.dirty_at = None;
+                self.search_page.local_results.clear();
+                self.search_page.remote_results.clear();
+                self.search_page.is_loading = false;
+                self.search_page.error_message = None;
+                self.search_page.scroll_to_top = true;
+                self.search_page.needs_focus = true;
+                self.abort_and_bump_search_seq();
+            }
+            SearchPageAction::SelectRecent(q) => {
+                self.search_page.query = q.clone();
+                self.search_page.dirty_at = None;
+                self.search_page.scroll_to_top = true;
+                record_recent_search(&mut self.search_page.recent_searches, &q);
+                self.persist_recent_searches();
+                self.launch_search_query(q, Some(ctx.clone()));
+            }
+            SearchPageAction::ClearRecents => {
+                self.search_page.recent_searches.clear();
+                self.persist_recent_searches();
+            }
+            SearchPageAction::OpenDetails(item) => {
+                let q = self.search_page.query.trim().to_string();
+                if !q.is_empty() {
+                    record_recent_search(&mut self.search_page.recent_searches, &q);
+                    self.persist_recent_searches();
+                }
+                self.open_details_for(item, Some(ctx.clone()));
+            }
+        }
     }
 
     fn open_details_for(&mut self, item: MediaItem, egui_ctx: Option<egui::Context>) {
-        self.autocomplete_open = false;
+        self.details_scroll_epoch = self.details_scroll_epoch.wrapping_add(1);
+        self.details_scroll_to_top = true;
+        if let Some(ctx) = &egui_ctx {
+            ctx.memory_mut(|m| {
+                if let Some(id) = m.focused() {
+                    m.surrender_focus(id);
+                }
+            });
+        }
         let existing = self
             .db
             .get_entry_by_identity(
@@ -902,30 +1046,22 @@ impl CineVaultApp {
                         det.similar_loading = false;
                     }
                 }
-                AppEvent::AutocompleteResults { query, items } => {
-                    if query == self.search_query.trim() {
-                        // Filter out Completed items and cap at 8 matches
-                        self.autocomplete_items = items
-                            .into_iter()
-                            .filter(|item| {
-                                !self.status_index.is_completed(
-                                    item.tmdb_id,
-                                    &item.media_type,
-                                    &item.imdb_id,
-                                )
-                            })
-                            .take(8)
-                            .collect();
-                        self.autocomplete_open = !self.autocomplete_items.is_empty();
-                    }
-                }
-                AppEvent::SearchResults { query, items } => {
-                    if !query.is_empty() {
-                        self.discover.items = items;
-                        self.discover.is_loading = false;
-                        self.details = None;
-                        self.active_tab = ActiveTab::Discover;
-                        self.autocomplete_open = false;
+                AppEvent::SearchResults {
+                    seq,
+                    query: _,
+                    items,
+                    is_partial,
+                    is_done,
+                } => {
+                    if seq == self.search_page.active_seq {
+                        self.search_page.remote_results = items;
+                        self.search_page.error_message = None;
+                        if is_done {
+                            self.search_page.is_loading = false;
+                            self.search_task = None;
+                        } else if is_partial {
+                            self.search_page.is_loading = true;
+                        }
                     }
                 }
                 AppEvent::DetailsLoaded { item, providers } => {
@@ -1171,18 +1307,16 @@ impl CineVaultApp {
             }
         }
 
-        // 5. 300ms Debounced Global Search Autocomplete
-        if let Some(dirty_at) = self.search_dirty_at
-            && Instant::now() >= dirty_at + Duration::from_millis(300)
-        {
-            self.search_dirty_at = None;
-            let q = self.search_query.trim().to_string();
-            if q.len() >= 2 && q != self.search_dispatched_query {
-                self.search_dispatched_query = q.clone();
-                self.spawn_search_fetch(q, true, Some(ctx.clone()));
-            } else if q.len() < 2 {
-                self.autocomplete_items.clear();
-                self.autocomplete_open = false;
+        // 5. 220ms Debounced Dedicated Search Page (with request_repaint_after fix)
+        const SEARCH_DEBOUNCE: Duration = Duration::from_millis(220);
+        if let Some(dirty_at) = self.search_page.dirty_at {
+            let elapsed = Instant::now().saturating_duration_since(dirty_at);
+            if elapsed >= SEARCH_DEBOUNCE {
+                self.search_page.dirty_at = None;
+                let q = self.search_page.query.trim().to_string();
+                self.launch_search_query(q, Some(ctx.clone()));
+            } else {
+                ctx.request_repaint_after(SEARCH_DEBOUNCE - elapsed);
             }
         }
 
@@ -1300,8 +1434,7 @@ impl CineVaultApp {
         ui: &mut egui::Ui,
         ctx: &egui::Context,
         top_inset_dp: f32,
-    ) -> Rect {
-        let mut bar_rect = Rect::NOTHING;
+    ) {
         let top_pad = top_inset_dp.round().clamp(0.0, 64.0) as i8;
         let logo_tex_id = self.ensure_app_logo_texture(ctx);
 
@@ -1392,7 +1525,7 @@ impl CineVaultApp {
                     Sense::click(),
                 );
 
-                let search_active = self.global_search_open || !self.search_query.is_empty();
+                let search_active = self.search_page.open;
                 let search_fg = if search_active || search_resp.hovered() {
                     theme::PRIMARY_HOVER
                 } else {
@@ -1463,16 +1596,11 @@ impl CineVaultApp {
                 );
 
                 if search_resp.clicked() {
-                    self.global_search_open = !self.global_search_open;
-                    if self.global_search_open {
-                        self.focus_global_search = true;
-                        if !self.autocomplete_items.is_empty() && !self.search_query.trim().is_empty() {
-                            self.autocomplete_open = true;
-                        }
-                    } else {
-                        self.autocomplete_open = false;
-                        self.focus_global_search = false;
-                    }
+                    self.details = None;
+                    self.search_page.open = true;
+                    self.search_page.needs_focus = true;
+                    self.search_page.scroll_to_top = true;
+                    self.load_recent_searches();
                     ctx.request_repaint();
                 }
 
@@ -1498,7 +1626,8 @@ impl CineVaultApp {
                 }
 
                 if gear_resp.clicked() {
-                    self.autocomplete_open = false;
+                    self.search_page.open = false;
+                    self.abort_and_bump_search_seq();
                     self.details = None;
                     if self.active_tab == ActiveTab::Settings {
                         self.active_tab = self.last_non_settings_tab;
@@ -1520,202 +1649,6 @@ impl CineVaultApp {
             ],
             Stroke::new(1.0, theme::BORDER_SUBTLE),
         );
-
-        // Expandable global search bar row directly beneath the header
-        if self.global_search_open {
-            let expand_frame = egui::Frame::NONE
-                .fill(theme::BG_WINDOW)
-                .inner_margin(egui::Margin::symmetric(12, 8))
-                .show(ui, |ui| {
-                    let search_w = ui.available_width();
-                    let (s_rect, _) =
-                        ui.allocate_exact_size(Vec2::new(search_w, 38.0), Sense::hover());
-                    bar_rect = s_rect;
-                    ui.painter().rect_filled(
-                        s_rect,
-                        CornerRadius::same(8),
-                        Color32::from_rgb(15, 18, 25),
-                    );
-                    ui.painter().rect_stroke(
-                        s_rect,
-                        CornerRadius::same(8),
-                        Stroke::new(1.0, Color32::from_rgb(37, 42, 54)),
-                        egui::StrokeKind::Inside,
-                    );
-
-                    let inner_rect = s_rect.shrink2(Vec2::new(10.0, 4.0));
-                    let mut search_ui = ui.new_child(
-                        egui::UiBuilder::new()
-                            .max_rect(inner_rect)
-                            .layout(egui::Layout::left_to_right(egui::Align::Center)),
-                    );
-                    search_ui.spacing_mut().item_spacing.x = 7.0;
-
-                    let (mag_rect, _) =
-                        search_ui.allocate_exact_size(Vec2::splat(15.0), Sense::hover());
-                    theme::paint_search_icon(
-                        search_ui.painter(),
-                        mag_rect,
-                        Color32::from_rgb(107, 114, 128),
-                    );
-
-                    let clear_reserve = if self.search_query.is_empty() { 4.0 } else { 26.0 };
-                    let input_w = (inner_rect.width() - 24.0 - clear_reserve).max(60.0);
-                    let resp = search_ui.add(
-                        egui::TextEdit::singleline(&mut self.search_query)
-                            .id(egui::Id::unique("global_header_search_input"))
-                            .hint_text(
-                                egui::RichText::new("Search movies, series, anime...")
-                                    .color(Color32::from_rgb(107, 114, 128))
-                                    .size(13.0),
-                            )
-                            .text_color(theme::TEXT_PRIMARY)
-                            .frame(egui::Frame::NONE)
-                            .font(egui::FontId::proportional(13.0))
-                            .desired_width(input_w),
-                    );
-                    if self.focus_global_search {
-                        resp.request_focus();
-                        self.focus_global_search = false;
-                    }
-                    if resp.changed() {
-                        self.search_dirty_at = Some(Instant::now());
-                        if self.search_query.trim().is_empty() {
-                            self.autocomplete_items.clear();
-                            self.autocomplete_open = false;
-                        }
-                    }
-                    if resp.lost_focus()
-                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                        && !self.search_query.trim().is_empty()
-                    {
-                        self.spawn_search_fetch(
-                            self.search_query.trim().to_string(),
-                            false,
-                            Some(ctx.clone()),
-                        );
-                    }
-
-                    if !self.search_query.is_empty() {
-                        let (clr_rect, clr_resp) =
-                            search_ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
-                        theme::paint_close_icon(
-                            search_ui.painter(),
-                            Rect::from_center_size(clr_rect.center(), Vec2::splat(14.0)),
-                            theme::TEXT_MUTED,
-                        );
-                        if clr_resp.clicked() {
-                            self.search_query.clear();
-                            self.search_dirty_at = None;
-                            self.search_dispatched_query.clear();
-                            self.autocomplete_items.clear();
-                            self.autocomplete_open = false;
-                        }
-                    }
-                });
-
-            let er = expand_frame.response.rect;
-            ui.painter().line_segment(
-                [Pos2::new(er.min.x, er.max.y), Pos2::new(er.max.x, er.max.y)],
-                Stroke::new(1.0, theme::BORDER_SUBTLE),
-            );
-        }
-
-        bar_rect
-    }
-
-    fn render_autocomplete_dropdown(&mut self, ctx: &egui::Context, anchor_rect: Rect) {
-        if !self.autocomplete_open || self.autocomplete_items.is_empty() {
-            return;
-        }
-        let width = anchor_rect.width().max(260.0);
-        let pos = Pos2::new(anchor_rect.min.x, anchor_rect.max.y + 6.0);
-        let mut clicked_item: Option<MediaItem> = None;
-
-        egui::Area::new(egui::Id::unique("search_autocomplete_dropdown"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(pos)
-            .show(ctx, |ui| {
-                egui::Frame::NONE
-                    .fill(theme::BG_ELEVATED)
-                    .stroke(Stroke::new(1.0, theme::GOLD_BORDER_SUBTLE))
-                    .corner_radius(CornerRadius::same(14))
-                    .inner_margin(egui::Margin::same(8))
-                    .show(ui, |ui| {
-                        ui.set_width((width - 16.0).max(220.0));
-                        for item in self.autocomplete_items.iter().take(8) {
-                            let row_resp = ui
-                                .horizontal(|ui| {
-                                    let (thumb_rect, _) = ui.allocate_exact_size(
-                                        Vec2::new(36.0, 52.0),
-                                        Sense::hover(),
-                                    );
-                                    let p = ui.painter_at(thumb_rect);
-                                    p.rect_filled(
-                                        thumb_rect,
-                                        CornerRadius::same(6),
-                                        theme::BG_CARD,
-                                    );
-                                    if let Some(tex) = self.image_cache.get_or_request(
-                                        &item.poster_path,
-                                        self.rt.handle(),
-                                        &self.client,
-                                        &self.event_tx,
-                                        ctx,
-                                    ) {
-                                        p.image(
-                                            tex,
-                                            thumb_rect,
-                                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                                            Color32::WHITE,
-                                        );
-                                    }
-
-                                    ui.vertical(|ui| {
-                                        ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new(&item.title)
-                                                    .color(theme::TEXT_PRIMARY)
-                                                    .strong()
-                                                    .size(13.5),
-                                            )
-                                            .truncate(),
-                                        );
-                                        ui.horizontal(|ui| {
-                                            if !item.release_year.is_empty() {
-                                                ui.label(
-                                                    egui::RichText::new(&item.release_year)
-                                                        .color(theme::TEXT_MUTED)
-                                                        .size(11.5),
-                                                );
-                                            }
-                                            let cat = item.category();
-                                            let (cbg, cfg) = theme::category_badge_colors(cat);
-                                            theme::draw_badge(
-                                                ui,
-                                                cat.badge_label(),
-                                                cbg,
-                                                cbg,
-                                                cfg,
-                                                10.0,
-                                            );
-                                        });
-                                    });
-                                })
-                                .response
-                                .interact(Sense::click());
-
-                            if row_resp.clicked() {
-                                clicked_item = Some(item.clone());
-                            }
-                            ui.separator();
-                        }
-                    });
-            });
-
-        if let Some(item) = clicked_item {
-            self.open_details_for(item, Some(ctx.clone()));
-        }
     }
 
     fn render_bottom_nav(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, bottom_inset_dp: f32) {
@@ -1786,7 +1719,12 @@ impl CineVaultApp {
                         if btn_resp.clicked() {
                             self.details = None;
                             self.trending_list_open = false;
-                            self.autocomplete_open = false;
+                            if self.search_page.open {
+                                self.search_page.open = false;
+                                self.search_page.dirty_at = None;
+                                self.search_page.is_loading = false;
+                                self.abort_and_bump_search_seq();
+                            }
                             match idx {
                                 0 => {
                                     self.active_tab = ActiveTab::Discover;
@@ -1876,17 +1814,26 @@ impl eframe::App for CineVaultApp {
                 self.render_bottom_nav(ui, &ctx, bottom_pad);
             });
 
-        // Global Top Header Bar (edge-to-edge full width with safe-area top inset)
-        let mut search_bar_rect = Rect::NOTHING;
-        let show_home_top_bar = !(self.active_tab == ActiveTab::Discover
-            && self.trending_list_open
-            && self.details.is_none());
+        // Global Top Header Bar (replaced by Search header on Search page, hidden on Details/Trending)
+        let details_open = self.details.is_some();
+        let search_open = self.search_page.open && !details_open;
+        let show_home_top_bar = !details_open
+            && !search_open
+            && !(self.active_tab == ActiveTab::Discover && self.trending_list_open);
 
-        if show_home_top_bar {
+        let mut pending_search_action: Option<SearchPageAction> = None;
+        if search_open {
+            egui::Panel::top("dedicated_search_top_header")
+                .frame(egui::Frame::NONE)
+                .show(ui, |ui| {
+                    pending_search_action =
+                        render_search_header(ui, &mut self.search_page, top_pad);
+                });
+        } else if show_home_top_bar {
             egui::Panel::top("global_top_header")
                 .frame(egui::Frame::NONE)
                 .show(ui, |ui| {
-                    search_bar_rect = self.render_top_search_bar(ui, &ctx, top_pad);
+                    self.render_top_search_bar(ui, &ctx, top_pad);
                 });
         }
 
@@ -1894,21 +1841,27 @@ impl eframe::App for CineVaultApp {
             .frame(
                 egui::Frame::central_panel(ui.style())
                     .fill(theme::BG_WINDOW)
-                    .inner_margin(egui::Margin {
-                        left: theme::HORIZONTAL_PAD as i8,
-                        right: theme::HORIZONTAL_PAD as i8,
-                        top: if show_home_top_bar {
-                            10
-                        } else {
-                            6 + top_pad.round().clamp(0.0, 48.0) as i8
-                        },
-                        bottom: 4,
+                    .inner_margin(if details_open {
+                        egui::Margin::ZERO
+                    } else {
+                        egui::Margin {
+                            left: theme::HORIZONTAL_PAD as i8,
+                            right: theme::HORIZONTAL_PAD as i8,
+                            top: if show_home_top_bar {
+                                10
+                            } else {
+                                6 + top_pad.round().clamp(0.0, 48.0) as i8
+                            },
+                            bottom: 4,
+                        }
                     }),
             )
             .show(ui, |ui| {
 
-                // Optional toast notification banner
-                if let Some(toast) = &self.toast {
+                // Optional inline toast notification banner (Details uses floating Area below)
+                if !details_open
+                    && let Some(toast) = &self.toast
+                {
                     let (bg, fg) = if toast.is_error {
                         (Color32::from_rgb(56, 20, 24), theme::TEXT_DANGER)
                     } else {
@@ -1926,12 +1879,47 @@ impl eframe::App for CineVaultApp {
                     ui.add_space(8.0);
                 }
 
-                egui::ScrollArea::vertical()
-                    .id_salt("main_scroll_area")
-                    .show(ui, |ui| {
+                let scroll_salt = if self.details.is_some() {
+                    egui::Id::unique(("details_scroll", self.details_scroll_epoch))
+                } else if search_open {
+                    egui::Id::unique("search_page_scroll")
+                } else if self.active_tab == ActiveTab::Discover && self.trending_list_open {
+                    egui::Id::unique("trending_list_scroll")
+                } else if self.active_tab == ActiveTab::Discover {
+                    egui::Id::unique("discover_scroll")
+                } else if self.active_tab == ActiveTab::Library {
+                    egui::Id::unique("library_scroll")
+                } else {
+                    egui::Id::unique("settings_scroll")
+                };
+                let mut scroll_area = egui::ScrollArea::vertical().id_salt(scroll_salt);
+                if self.details.is_some() && self.details_scroll_to_top {
+                    scroll_area = scroll_area.vertical_scroll_offset(0.0);
+                    self.details_scroll_to_top = false;
+                } else if search_open && self.search_page.scroll_to_top {
+                    scroll_area = scroll_area.vertical_scroll_offset(0.0);
+                    self.search_page.scroll_to_top = false;
+                }
+                scroll_area.show(ui, |ui| {
                         let rt_handle = self.rt.handle().clone();
                         let client = self.client.clone();
                         let tx = self.event_tx.clone();
+
+                        if search_open {
+                            if let Some(s_act) = render_search_body(
+                                ui,
+                                &mut self.search_page,
+                                &self.discover.items,
+                                &self.status_index,
+                                &mut self.image_cache,
+                                &rt_handle,
+                                &client,
+                                &tx,
+                            ) {
+                                pending_search_action = Some(s_act);
+                            }
+                            return;
+                        }
 
                         if let Some(det_state) = &mut self.details {
                             if let Some(det_act) = render_details_view(
@@ -1942,6 +1930,7 @@ impl eframe::App for CineVaultApp {
                                 &rt_handle,
                                 &client,
                                 &tx,
+                                top_pad,
                             ) {
                                 match det_act {
                                     DetailsAction::Back => {
@@ -2305,8 +2294,35 @@ impl eframe::App for CineVaultApp {
                     });
             });
 
-        // Floating 8-item autocomplete dropdown
-        self.render_autocomplete_dropdown(&ctx, search_bar_rect);
+        // Floating toast overlay when Details View is open so the full-bleed backdrop stays flush
+        if details_open
+            && let Some(toast) = &self.toast
+        {
+            let (bg, fg) = if toast.is_error {
+                (Color32::from_rgb(56, 20, 24), theme::TEXT_DANGER)
+            } else {
+                (Color32::from_rgb(20, 48, 38), theme::TEXT_SUCCESS)
+            };
+            let max_w = (ctx.content_rect().width() - 28.0).clamp(200.0, 420.0);
+            egui::Area::new(egui::Id::unique("details_floating_toast"))
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::CENTER_BOTTOM, Vec2::new(0.0, -(76.0 + bottom_pad)))
+                .show(&ctx, |ui| {
+                    egui::Frame::NONE
+                        .fill(bg)
+                        .stroke(Stroke::new(1.0, fg))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(egui::Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.set_max_width(max_w);
+                            ui.label(egui::RichText::new(&toast.message).color(fg).size(12.5));
+                        });
+                });
+        }
+
+        if let Some(s_act) = pending_search_action {
+            self.handle_search_page_action(s_act, &ctx);
+        }
 
         // Touch-friendly 5-status bottom sheet popup
         if let Some(sheet_item) = self.status_sheet_item.clone() {
@@ -2479,6 +2495,7 @@ mod tests {
                     app.rt.handle(),
                     &app.client,
                     &app.event_tx,
+                    0.0,
                 );
             }
             let _ = render_status_bottom_sheet(
@@ -2770,8 +2787,12 @@ mod tests {
         });
         out.textures_delta.clear();
 
-        // Confirm zero non-ASCII icon characters in settings_view.rs and app.rs code
-        for path in ["src/ui/settings_view.rs", "src/ui/app.rs"] {
+        // Confirm zero non-ASCII icon characters in settings_view.rs, search_view.rs, and app.rs code
+        for path in [
+            "src/ui/settings_view.rs",
+            "src/ui/search_view.rs",
+            "src/ui/app.rs",
+        ] {
             let src = std::fs::read_to_string(path).unwrap();
             for (idx, line) in src.lines().enumerate() {
                 let code = line.split("//").next().unwrap_or("");
@@ -2923,6 +2944,77 @@ mod tests {
         });
         app.poll_async_channels(&ctx);
         assert!(!app.discover.because_watching_shelves[2].is_loading);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn opening_details_isolates_scroll_and_resets_to_top_once() {
+        let dir = std::env::temp_dir().join("cinevault_details_scroll_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = AppPaths::from_base_dir(&dir);
+        paths.ensure_dirs().unwrap();
+        let db = Database::open_in_memory().unwrap();
+
+        let item1 = MediaItem {
+            tmdb_id: 101,
+            media_type: "movie".into(),
+            title: "First Movie".into(),
+            ..Default::default()
+        };
+        let item2 = MediaItem {
+            tmdb_id: 102,
+            media_type: "tv".into(),
+            title: "Second Series".into(),
+            ..Default::default()
+        };
+
+        let ctx = egui::Context::default();
+        theme::apply_noir_gold_theme(&ctx);
+        let mut app = CineVaultApp::with_parts(paths, db, Some(ctx.clone()), false);
+        assert_eq!(app.details_scroll_epoch, 0);
+        assert!(!app.details_scroll_to_top);
+
+        // Simulate Discover previously scrolled down, then open first Details item
+        let raw_input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(412.0, 915.0))),
+            ..Default::default()
+        };
+        app.open_details_for(item1, Some(ctx.clone()));
+        assert_eq!(app.details_scroll_epoch, 1);
+        assert!(app.details_scroll_to_top);
+
+        // Simulate the exact CentralPanel ScrollArea selection & one-shot reset
+        let mut out = ctx.run_ui(raw_input.clone(), |ui| {
+            let mut scroll_area = egui::ScrollArea::vertical()
+                .id_salt(egui::Id::unique(("details_scroll", app.details_scroll_epoch)));
+            if app.details.is_some() && app.details_scroll_to_top {
+                scroll_area = scroll_area.vertical_scroll_offset(0.0);
+                app.details_scroll_to_top = false;
+            }
+            let scroll_out = scroll_area.show(ui, |ui| {
+                if let Some(det) = &mut app.details {
+                    let _ = render_details_view(
+                        ui,
+                        det,
+                        &app.status_index,
+                        &mut app.image_cache,
+                        app.rt.handle(),
+                        &app.client,
+                        &app.event_tx,
+                        0.0,
+                    );
+                }
+            });
+            assert_eq!(scroll_out.state.clamped_offset().y, 0.0);
+        });
+        out.textures_delta.clear();
+        assert!(!app.details_scroll_to_top);
+
+        // Opening a second item from inside Details ("More in {Genre}") bumps epoch & resets again
+        app.open_details_for(item2, Some(ctx.clone()));
+        assert_eq!(app.details_scroll_epoch, 2);
+        assert!(app.details_scroll_to_top);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

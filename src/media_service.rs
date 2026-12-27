@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
 use reqwest::Client;
@@ -10,7 +10,7 @@ use crate::db::{Database, LibraryStatusIndex};
 use crate::google_drive::url_encode_component;
 use crate::imdb;
 use crate::models::{
-    CastMember, LibraryEntry, MediaCategory, MediaGenre, MediaItem, SimilarGenreSet,
+    AppEvent, CastMember, LibraryEntry, MediaCategory, MediaGenre, MediaItem, SimilarGenreSet,
     WatchProvider, WatchProvidersResult, detect_is_anime,
 };
 use crate::tmdb;
@@ -1418,6 +1418,358 @@ pub async fn fetch_similar_for_group(
     Ok((primary_genres, items))
 }
 
+/// Execute a single fast HTTP GET with an explicit per-request timeout and zero retries.
+/// Used exclusively by interactive live Search so stalled sources fail fast.
+async fn get_json_fast<T: DeserializeOwned>(
+    client: &Client,
+    url: &str,
+    timeout: Duration,
+) -> Result<T, String> {
+    let resp = client
+        .get(url)
+        .timeout(timeout)
+        .send()
+        .await
+        .map_err(|e| {
+            let msg = if e.is_timeout() {
+                format!("Search timeout for {url}: {e}")
+            } else {
+                format!("Search request error for {url}: {e}")
+            };
+            log::warn!("[Search HTTP] {msg}");
+            msg
+        })?;
+    let status = resp.status();
+    if !status.is_success() {
+        let msg = format!("Search HTTP {status} for {url}");
+        log::warn!("[Search HTTP] {msg}");
+        return Err(msg);
+    }
+    resp.json::<T>().await.map_err(|e| {
+        let msg = format!("Search JSON parse error for {url}: {e}");
+        log::warn!("[Search HTTP] {msg}");
+        msg
+    })
+}
+
+/// Split a string into lowercase ASCII alphanumeric search tokens.
+pub fn normalize_search_tokens(raw: &str) -> Vec<String> {
+    raw.to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|tok| !tok.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+/// Richness score used to choose the better record when deduplicating search results.
+fn search_item_richness(item: &MediaItem) -> (u8, u8, i64, i64, u8) {
+    (
+        u8::from(!item.poster_path.trim().is_empty()),
+        u8::from(!item.release_year.trim().is_empty()),
+        (item.display_rating() * 100.0).round() as i64,
+        (item.popularity * 100.0).round() as i64,
+        u8::from(!item.overview.trim().is_empty()),
+    )
+}
+
+/// Compute relevance `(tier, score)` for a single candidate title against normalized query tokens.
+fn score_search_title(q_norm: &str, q_tokens: &[String], candidate: &str) -> (u8, i32) {
+    let t_tokens = normalize_search_tokens(candidate);
+    if t_tokens.is_empty() || q_tokens.is_empty() {
+        return (0, -100);
+    }
+    let t_norm = t_tokens.join(" ");
+    if t_norm == q_norm {
+        return (4, 1000);
+    }
+    if t_norm.starts_with(q_norm) {
+        return (3, 800);
+    }
+
+    // Check whether every query token matches the START of a title word
+    let all_word_prefix = q_tokens
+        .iter()
+        .all(|qt| t_tokens.iter().any(|tw| tw.starts_with(qt.as_str())));
+    if all_word_prefix {
+        let mut cursor = 0usize;
+        let mut ordered = true;
+        for qt in q_tokens {
+            if let Some(pos) = t_tokens[cursor..]
+                .iter()
+                .position(|tw| tw.starts_with(qt.as_str()))
+            {
+                cursor += pos + 1;
+            } else {
+                ordered = false;
+                break;
+            }
+        }
+        return (2, 600 + if ordered { 40 } else { 0 });
+    }
+
+    // Lower tier: every query token appears as a substring somewhere in normalized title
+    let all_substring = q_tokens.iter().all(|qt| t_norm.contains(qt.as_str()));
+    if all_substring {
+        return (1, 350);
+    }
+
+    // Loose fuzzy hit (e.g. "The Odd Couple" missing "ody" or unrelated TVMaze hit)
+    (0, -100)
+}
+
+/// Rank, deduplicate, and filter fuzzy noise from combined search results.
+/// Excludes weak fuzzy hits whenever at least one strong match (tier >= 2) exists.
+/// Does NOT filter out `WatchStatus::Completed` items.
+pub fn rank_and_filter_search_results(query: &str, items: Vec<MediaItem>) -> Vec<MediaItem> {
+    let q_tokens = normalize_search_tokens(query);
+    if q_tokens.is_empty() {
+        return Vec::new();
+    }
+    let q_norm = q_tokens.join(" ");
+
+    // Deduplicate by (normalized_title, release_year, category), keeping richest metadata
+    let mut best_by_key: HashMap<(String, String, MediaCategory), MediaItem> = HashMap::new();
+    for item in items {
+        let title_norm = normalize_search_tokens(&item.title).join(" ");
+        if title_norm.is_empty() {
+            continue;
+        }
+        let key = (title_norm, item.release_year.trim().to_string(), item.category());
+        match best_by_key.get_mut(&key) {
+            Some(existing) => {
+                if search_item_richness(&item) > search_item_richness(existing) {
+                    *existing = item;
+                }
+            }
+            None => {
+                best_by_key.insert(key, item);
+            }
+        }
+    }
+
+    let mut scored: Vec<(u8, i32, MediaItem)> = best_by_key
+        .into_values()
+        .map(|item| {
+            let main = score_search_title(&q_norm, &q_tokens, &item.title);
+            let best = if !item.original_title.trim().is_empty()
+                && !item
+                    .original_title
+                    .eq_ignore_ascii_case(item.title.trim())
+            {
+                let orig = score_search_title(&q_norm, &q_tokens, &item.original_title);
+                if orig > main { orig } else { main }
+            } else {
+                main
+            };
+            (best.0, best.1, item)
+        })
+        .collect();
+
+    let has_strong = scored.iter().any(|(tier, _, _)| *tier >= 2);
+    if has_strong {
+        scored.retain(|(tier, _, _)| *tier >= 2);
+    }
+
+    scored.sort_by(|a, b| {
+        let (_, sa, ia) = a;
+        let (_, sb, ib) = b;
+        sb.cmp(sa)
+            .then_with(|| {
+                let ra = search_item_richness(ia);
+                let rb = search_item_richness(ib);
+                rb.0.cmp(&ra.0)
+                    .then_with(|| rb.1.cmp(&ra.1))
+                    .then_with(|| rb.2.cmp(&ra.2))
+                    .then_with(|| rb.3.cmp(&ra.3))
+            })
+            .then_with(|| ia.title.len().cmp(&ib.title.len()))
+    });
+
+    scored.into_iter().map(|(_, _, item)| item).collect()
+}
+
+/// Instant synchronous local search over cached Discover items and the user's Library.
+pub fn search_local_instant(
+    query: &str,
+    discover_items: &[MediaItem],
+    library_entries: &[LibraryEntry],
+) -> Vec<MediaItem> {
+    let q_tokens = normalize_search_tokens(query);
+    if q_tokens.is_empty() {
+        return Vec::new();
+    }
+    let q_norm = q_tokens.join(" ");
+    let mut candidates = Vec::new();
+    for item in discover_items {
+        candidates.push(item.clone());
+    }
+    for entry in library_entries {
+        candidates.push(entry.to_media_item());
+    }
+    let ranked = rank_and_filter_search_results(query, candidates);
+    ranked
+        .into_iter()
+        .filter(|item| {
+            score_search_title(&q_norm, &q_tokens, &item.title).0 >= 2
+                || (!item.original_title.is_empty()
+                    && score_search_title(&q_norm, &q_tokens, &item.original_title).0 >= 2)
+        })
+        .collect()
+}
+
+/// Progressive concurrent search across IMDb, TVMaze, Jikan, and optional TMDB.
+/// Emits partial ranked results immediately as each fast source resolves, and finishes
+/// with a final merged event within a 5s hard total cap.
+pub async fn search_media_progressive(
+    client: Client,
+    db: Database,
+    settings: AppSettings,
+    query: String,
+    tx: tokio::sync::mpsc::UnboundedSender<AppEvent>,
+    seq: u64,
+    egui_ctx: Option<egui::Context>,
+) {
+    let trimmed = query.trim().to_string();
+    if trimmed.is_empty() {
+        let _ = tx.send(AppEvent::SearchResults {
+            seq,
+            query: trimmed,
+            items: Vec::new(),
+            is_partial: false,
+            is_done: true,
+        });
+        if let Some(ctx) = egui_ctx {
+            ctx.request_repaint();
+        }
+        return;
+    }
+
+    let per_source = Duration::from_secs(4);
+    let total_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let (res_tx, mut res_rx) =
+        tokio::sync::mpsc::unbounded_channel::<(&'static str, Vec<MediaItem>)>();
+    let mut expected_sources = 3usize;
+
+    // 1. Optional TMDB multi-search
+    if !settings.tmdb_api_key.trim().is_empty() {
+        expected_sources += 1;
+        let c = client.clone();
+        let key = settings.tmdb_api_key.trim().to_string();
+        let q = trimmed.clone();
+        let rtx = res_tx.clone();
+        tokio::spawn(async move {
+            let items = tokio::time::timeout(per_source, tmdb::search_tmdb(&c, &key, &q))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default();
+            let _ = rtx.send(("TMDB", items));
+        });
+    }
+
+    // 2. IMDb public suggestion JSON (usually fastest ~300-1200ms)
+    {
+        let c = client.clone();
+        let d = db.clone();
+        let q = trimmed.clone();
+        let rtx = res_tx.clone();
+        tokio::spawn(async move {
+            let items = imdb::search_suggestions_with_timeout(&c, Some(&d), &q, per_source)
+                .await
+                .unwrap_or_default();
+            let _ = rtx.send(("IMDb", items));
+        });
+    }
+
+    // 3. TVMaze fast show search (zero retries)
+    {
+        let c = client.clone();
+        let d = db.clone();
+        let q = trimmed.clone();
+        let rtx = res_tx.clone();
+        tokio::spawn(async move {
+            let url = format!(
+                "https://api.tvmaze.com/search/shows?q={}",
+                url_encode_component(&q)
+            );
+            let items = get_json_fast::<Vec<TvMazeSearchResult>>(&c, &url, per_source)
+                .await
+                .map(|v| {
+                    v.into_iter()
+                        .take(10)
+                        .map(|r| tvmaze_show_to_item(r.show, Some(&d)))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let _ = rtx.send(("TVMaze", items));
+        });
+    }
+
+    // 4. Jikan fast anime search (zero retries)
+    {
+        let c = client.clone();
+        let q = trimmed.clone();
+        let rtx = res_tx.clone();
+        tokio::spawn(async move {
+            let url = format!(
+                "https://api.jikan.moe/v4/anime?q={}&limit=8",
+                url_encode_component(&q)
+            );
+            let items = get_json_fast::<JikanListResponse>(&c, &url, per_source)
+                .await
+                .map(|r| r.data.into_iter().map(jikan_to_item).collect())
+                .unwrap_or_default();
+            let _ = rtx.send(("Jikan", items));
+        });
+    }
+    drop(res_tx);
+
+    let mut accumulated: Vec<MediaItem> = Vec::new();
+    let mut received = 0usize;
+    while received < expected_sources {
+        match tokio::time::timeout_at(total_deadline, res_rx.recv()).await {
+            Ok(Some((_source, batch))) => {
+                received += 1;
+                if !batch.is_empty() {
+                    accumulated.extend(batch);
+                    if received < expected_sources {
+                        let ranked = rank_and_filter_search_results(&trimmed, accumulated.clone());
+                        let _ = tx.send(AppEvent::SearchResults {
+                            seq,
+                            query: trimmed.clone(),
+                            items: ranked,
+                            is_partial: true,
+                            is_done: false,
+                        });
+                        if let Some(ctx) = &egui_ctx {
+                            ctx.request_repaint();
+                        }
+                    }
+                }
+            }
+            Ok(None) => break,
+            Err(_) => {
+                log::warn!(
+                    "[Search] Hard deadline reached after {received}/{expected_sources} sources for '{trimmed}'"
+                );
+                break;
+            }
+        }
+    }
+
+    let final_items = rank_and_filter_search_results(&trimmed, accumulated);
+    let _ = tx.send(AppEvent::SearchResults {
+        seq,
+        query: trimmed,
+        items: final_items,
+        is_partial: false,
+        is_done: true,
+    });
+    if let Some(ctx) = egui_ctx {
+        ctx.request_repaint();
+    }
+}
+
 /// Keyless search across IMDb Suggestions + TVMaze + Jikan (plus optional TMDB).
 pub async fn search_media(
     client: &Client,
@@ -1643,6 +1995,14 @@ pub fn build_fallback_providers(item: &MediaItem, region: &str) -> WatchProvider
             provider_type: "Web Stream".to_string(),
             link: format!("https://vidbox.to/search?q={encoded_title}"),
         });
+        if matches!(item.category(), MediaCategory::Movie | MediaCategory::WebSeries) {
+            flatrate.push(WatchProvider {
+                provider_name: "Cinejoy".to_string(),
+                logo_path: String::new(),
+                provider_type: "Web Stream".to_string(),
+                link: "https://cinejoy.pk/".to_string(),
+            });
+        }
     }
 
     let imdb_link = if !item.imdb_id.is_empty() {
@@ -2596,6 +2956,127 @@ mod tests {
             .flatrate
             .iter()
             .any(|p| p.provider_name == "IMDb" && p.link.contains("tt15239678")));
+    }
+
+    #[test]
+    fn cinejoy_added_only_for_movies_and_web_series_and_deduplicates() {
+        let movie = MediaItem {
+            title: "Inception".into(),
+            media_type: "movie".into(),
+            is_anime: false,
+            ..Default::default()
+        };
+        let mut movie_prov = build_fallback_providers(&movie, "us");
+        let movie_cj = movie_prov
+            .flatrate
+            .iter()
+            .find(|p| p.provider_name == "Cinejoy")
+            .expect("Movie should include Cinejoy");
+        assert_eq!(movie_cj.provider_type, "Web Stream");
+        assert_eq!(movie_cj.link, "https://cinejoy.pk/");
+
+        let series = MediaItem {
+            title: "The Mentalist".into(),
+            media_type: "tv".into(),
+            is_anime: false,
+            ..Default::default()
+        };
+        let series_prov = build_fallback_providers(&series, "us");
+        let series_cj = series_prov
+            .flatrate
+            .iter()
+            .find(|p| p.provider_name == "Cinejoy")
+            .expect("Web Series should include Cinejoy");
+        assert_eq!(series_cj.provider_type, "Web Stream");
+        assert_eq!(series_cj.link, "https://cinejoy.pk/");
+
+        for media_type in ["tv", "movie"] {
+            let anime = MediaItem {
+                title: "Frieren".into(),
+                media_type: media_type.into(),
+                is_anime: true,
+                ..Default::default()
+            };
+            let anime_prov = build_fallback_providers(&anime, "us");
+            assert!(
+                !anime_prov.flatrate.iter().any(|p| p.provider_name == "Cinejoy"),
+                "Anime ({media_type}) must not include Cinejoy"
+            );
+        }
+
+        // Merging fallback providers twice must not duplicate Cinejoy
+        let extra = build_fallback_providers(&movie, "us");
+        for link in extra.flatrate {
+            if !movie_prov
+                .flatrate
+                .iter()
+                .any(|p| p.provider_name == link.provider_name)
+            {
+                movie_prov.flatrate.push(link);
+            }
+        }
+        assert_eq!(
+            movie_prov
+                .flatrate
+                .iter()
+                .filter(|p| p.provider_name == "Cinejoy")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn rank_and_filter_search_results_prioritizes_prefix_and_drops_fuzzy_noise() {
+        let items = vec![
+            MediaItem {
+                title: "The Body".into(),
+                media_type: "movie".into(),
+                release_year: "2001".into(),
+                ..Default::default()
+            },
+            MediaItem {
+                title: "The Odd Couple".into(),
+                media_type: "tv".into(),
+                release_year: "1970".into(),
+                ..Default::default()
+            },
+            MediaItem {
+                title: "The Body Farm".into(),
+                media_type: "tv".into(),
+                release_year: "2011".into(),
+                ..Default::default()
+            },
+            MediaItem {
+                title: "The Odyssey".into(),
+                media_type: "movie".into(),
+                release_year: "2026".into(),
+                poster_path: "https://example.com/odyssey.jpg".into(),
+                imdb_rating: 8.1,
+                ..Default::default()
+            },
+            MediaItem {
+                title: "The Odyssey".into(),
+                media_type: "movie".into(),
+                release_year: "2026".into(),
+                poster_path: String::new(),
+                ..Default::default()
+            },
+        ];
+
+        let ranked = rank_and_filter_search_results("the ody", items);
+        assert_eq!(ranked.len(), 1, "noisy hits and blank duplicate must be filtered out");
+        assert_eq!(ranked[0].title, "The Odyssey");
+        assert_eq!(ranked[0].poster_path, "https://example.com/odyssey.jpg");
+
+        // Fallback retains fuzzy matches ONLY when zero strong prefix/word-prefix matches exist
+        let only_fuzzy = vec![MediaItem {
+            title: "The Body".into(),
+            media_type: "movie".into(),
+            ..Default::default()
+        }];
+        let fallback = rank_and_filter_search_results("the ody", only_fuzzy);
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0].title, "The Body");
     }
 
     #[test]
