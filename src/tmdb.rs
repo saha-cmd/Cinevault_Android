@@ -501,6 +501,7 @@ pub async fn fetch_tmdb_details(
                     name: m.name,
                     character: m.character,
                     profile_path: tmdb_profile_url(m.profile_path.as_deref().unwrap_or("")),
+                    imdb_id: String::new(),
                 })
                 .collect()
         })

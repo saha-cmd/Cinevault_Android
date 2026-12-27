@@ -3,6 +3,9 @@ package com.cinevault.android
 import android.app.Activity
 import android.app.NativeActivity
 import android.content.ActivityNotFoundException
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
@@ -189,6 +192,32 @@ class CineVaultActivity : NativeActivity() {
     fun openExternalUrl(url: String): Boolean {
         lastLaunchError = null
         return runOnUiThreadBlocking { openExternalUrlDirect(url) }
+    }
+
+    @Suppress("unused")
+    fun copyToClipboard(text: String): Boolean {
+        lastLaunchError = null
+        if (text.isBlank()) {
+            lastLaunchError = "Nothing to copy"
+            return false
+        }
+        return runOnUiThreadBlocking {
+            try {
+                val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                if (clipboard == null) {
+                    lastLaunchError = "Clipboard service unavailable"
+                    Log.e(TAG, "ClipboardManager unavailable")
+                    return@runOnUiThreadBlocking false
+                }
+                val clip = ClipData.newPlainText("CineVault Title", text)
+                clipboard.setPrimaryClip(clip)
+                true
+            } catch (e: Exception) {
+                lastLaunchError = "${e.javaClass.simpleName}: ${e.message ?: "clipboard error"}"
+                Log.e(TAG, "Failed to copy text to clipboard", e)
+                false
+            }
+        }
     }
 
     private fun launchApkInstallerDirect(apkPath: String): String {

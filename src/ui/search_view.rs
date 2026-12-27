@@ -68,7 +68,7 @@ pub enum SearchPageAction {
     ClearQuery,
     SelectRecent(String),
     ClearRecents,
-    OpenDetails(MediaItem),
+    OpenDetails(MediaItem, Option<(Rect, f32)>),
 }
 
 /// Dedicated full-screen Search header replacing the global `CINEVAULT` top bar while open.
@@ -316,11 +316,14 @@ pub fn render_search_body(
             });
         }
 
-        // Popular Now (up to 6 unique titles from Discover)
+        // Popular Now (up to 6 unique non-completed titles from Discover)
         let mut popular: Vec<&MediaItem> = Vec::new();
         for item in discover_items {
             if popular.len() >= 6 {
                 break;
+            }
+            if status_index.is_completed(item.tmdb_id, &item.media_type, &item.imdb_id) {
+                continue;
             }
             if !popular
                 .iter()
@@ -339,8 +342,12 @@ pub fn render_search_body(
             );
             ui.add_space(8.0);
             for item in popular {
-                if paint_popular_row(ui, item).clicked() {
-                    action = Some(SearchPageAction::OpenDetails(item.clone()));
+                let row_resp = paint_popular_row(ui, item);
+                if row_resp.clicked() {
+                    action = Some(SearchPageAction::OpenDetails(
+                        item.clone(),
+                        Some((row_resp.rect, 10.0)),
+                    ));
                 }
                 ui.add_space(4.0);
             }
@@ -450,9 +457,8 @@ pub fn render_search_body(
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = col_gap;
             for item in row {
-                let lib_status =
-                    status_index.status_for(item.tmdb_id, &item.media_type, &item.imdb_id);
-                if let Some(clicked_item) = poster_card::render_shelf_poster_card(
+                let lib_status = status_index.status_for_item(item);
+                if let Some((clicked_item, poster_rect)) = poster_card::render_shelf_poster_card(
                     ui,
                     item,
                     card_w,
@@ -463,7 +469,10 @@ pub fn render_search_body(
                     client,
                     tx,
                 ) {
-                    action = Some(SearchPageAction::OpenDetails(clicked_item));
+                    action = Some(SearchPageAction::OpenDetails(
+                        clicked_item,
+                        Some((poster_rect, 10.0)),
+                    ));
                 }
             }
         });

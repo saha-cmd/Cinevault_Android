@@ -1517,6 +1517,50 @@ fn score_search_title(q_norm: &str, q_tokens: &[String], candidate: &str) -> (u8
     (0, -100)
 }
 
+/// Merge missing identity and metadata fields from `donor` into `winner` during deduplication.
+/// Preserves non-empty `imdb_id`, real `tmdb_id`, `is_anime`, and richer metadata fields so saved
+/// library entries remain linked to their SQLite record even when a remote hit wins on richness.
+fn merge_search_item_identity(winner: &mut MediaItem, donor: &MediaItem) {
+    if winner.imdb_id.trim().is_empty() && !donor.imdb_id.trim().is_empty() {
+        winner.imdb_id = donor.imdb_id.trim().to_string();
+    }
+    if !crate::models::is_real_tmdb_id(winner.tmdb_id)
+        && crate::models::is_real_tmdb_id(donor.tmdb_id)
+    {
+        winner.tmdb_id = donor.tmdb_id;
+    }
+    if !winner.is_anime && donor.is_anime {
+        winner.is_anime = true;
+    }
+    if winner.poster_path.trim().is_empty() && !donor.poster_path.trim().is_empty() {
+        winner.poster_path = donor.poster_path.clone();
+    }
+    if winner.backdrop_path.trim().is_empty() && !donor.backdrop_path.trim().is_empty() {
+        winner.backdrop_path = donor.backdrop_path.clone();
+    }
+    if winner.release_year.trim().is_empty() && !donor.release_year.trim().is_empty() {
+        winner.release_year = donor.release_year.clone();
+    }
+    if winner.overview.trim().is_empty() && !donor.overview.trim().is_empty() {
+        winner.overview = donor.overview.clone();
+    }
+    if winner.genres.is_empty() && !donor.genres.is_empty() {
+        winner.genres = donor.genres.clone();
+    }
+    if winner.original_title.trim().is_empty() && !donor.original_title.trim().is_empty() {
+        winner.original_title = donor.original_title.clone();
+    }
+    if winner.tagline.trim().is_empty() && !donor.tagline.trim().is_empty() {
+        winner.tagline = donor.tagline.clone();
+    }
+    if donor.imdb_rating > winner.imdb_rating {
+        winner.imdb_rating = donor.imdb_rating;
+    }
+    if donor.tmdb_rating > winner.tmdb_rating {
+        winner.tmdb_rating = donor.tmdb_rating;
+    }
+}
+
 /// Rank, deduplicate, and filter fuzzy noise from combined search results.
 /// Excludes weak fuzzy hits whenever at least one strong match (tier >= 2) exists.
 /// Does NOT filter out `WatchStatus::Completed` items.
@@ -1528,6 +1572,7 @@ pub fn rank_and_filter_search_results(query: &str, items: Vec<MediaItem>) -> Vec
     let q_norm = q_tokens.join(" ");
 
     // Deduplicate by (normalized_title, release_year, category), keeping richest metadata
+    // while preserving non-empty imdb_id, real tmdb_id, and is_anime from either duplicate.
     let mut best_by_key: HashMap<(String, String, MediaCategory), MediaItem> = HashMap::new();
     for item in items {
         let title_norm = normalize_search_tokens(&item.title).join(" ");
@@ -1538,7 +1583,11 @@ pub fn rank_and_filter_search_results(query: &str, items: Vec<MediaItem>) -> Vec
         match best_by_key.get_mut(&key) {
             Some(existing) => {
                 if search_item_richness(&item) > search_item_richness(existing) {
-                    *existing = item;
+                    let mut winner = item;
+                    merge_search_item_identity(&mut winner, existing);
+                    *existing = winner;
+                } else {
+                    merge_search_item_identity(existing, &item);
                 }
             }
             None => {
@@ -1811,6 +1860,174 @@ pub async fn search_media(
     merged
 }
 
+/// Upgrade `http://` image URLs to `https://` without modifying already-secure URLs.
+fn upgrade_http_to_https(url: &str) -> String {
+    let trimmed = url.trim();
+    if let Some(rest) = trimmed.strip_prefix("http://") {
+        format!("https://{rest}")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Extract deduplicated actor names from an IMDb suggestion `"Starring: A, B, C"` string.
+/// Returns empty for normal synopsis prose.
+fn extract_starring_names(overview: &str) -> Vec<String> {
+    let trimmed = overview.trim();
+    let Some(prefix) = trimmed.get(..9) else {
+        return Vec::new();
+    };
+    if !prefix.eq_ignore_ascii_case("starring:") {
+        return Vec::new();
+    }
+    let rest = &trimmed[9..];
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for raw in rest.split(',') {
+        let name = raw.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let lower = name.to_ascii_lowercase();
+        if seen.insert(lower) {
+            out.push(name.to_string());
+        }
+    }
+    out
+}
+
+/// Deduplicate cast members case-insensitively by `name`, keeping non-empty `character`
+/// and non-empty `profile_path` when duplicates exist, and dropping empty names.
+fn dedup_cast_members(cast: Vec<CastMember>) -> Vec<CastMember> {
+    let mut out: Vec<CastMember> = Vec::new();
+    let mut index_by_name: HashMap<String, usize> = HashMap::new();
+    for member in cast {
+        let name = member.name.trim().to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let character = member.character.trim().to_string();
+        let profile_path = upgrade_http_to_https(&member.profile_path);
+        let imdb_id = if crate::models::is_valid_imdb_name_id(&member.imdb_id) {
+            member.imdb_id.trim().to_string()
+        } else {
+            String::new()
+        };
+        let key = name.to_ascii_lowercase();
+        if let Some(&idx) = index_by_name.get(&key) {
+            let existing = &mut out[idx];
+            if existing.character.trim().is_empty() && !character.is_empty() {
+                existing.character = character;
+            }
+            if existing.profile_path.trim().is_empty() && !profile_path.is_empty() {
+                existing.profile_path = profile_path;
+            }
+            if existing.imdb_id.trim().is_empty() && !imdb_id.is_empty() {
+                existing.imdb_id = imdb_id;
+            }
+        } else {
+            index_by_name.insert(key, out.len());
+            out.push(CastMember {
+                name,
+                character,
+                profile_path,
+                imdb_id,
+            });
+        }
+    }
+    out
+}
+
+/// Stable-sort cast members matching `lead_names` to the front in the exact order listed.
+fn prioritize_cast_by_names(cast: &mut [CastMember], lead_names: &[String]) {
+    if lead_names.is_empty() || cast.len() <= 1 {
+        return;
+    }
+    let rank_map: HashMap<String, usize> = lead_names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.trim().to_ascii_lowercase(), i))
+        .collect();
+    cast.sort_by_key(|m| {
+        rank_map
+            .get(&m.name.trim().to_ascii_lowercase())
+            .copied()
+            .unwrap_or(usize::MAX)
+    });
+}
+
+fn sanitize_imdb_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.len() < 3 || !trimmed.starts_with("tt") {
+        return None;
+    }
+    if trimmed[2..].bytes().all(|b| b.is_ascii_digit()) {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+fn is_wikidata_qid(s: &str) -> bool {
+    let t = s.trim();
+    t.len() >= 2 && t.starts_with('Q') && t[1..].bytes().all(|b| b.is_ascii_digit())
+}
+
+fn normalize_wikimedia_image_url(raw: &str) -> String {
+    let upgraded = upgrade_http_to_https(raw);
+    if upgraded.is_empty() {
+        return String::new();
+    }
+    let lower = upgraded.to_ascii_lowercase();
+    let base_no_query = lower.split('?').next().unwrap_or(&lower);
+    for ext in [".svg", ".tif", ".tiff", ".pdf", ".webm", ".ogv"] {
+        if base_no_query.ends_with(ext) {
+            return String::new();
+        }
+    }
+    if lower.contains("commons.wikimedia.org/wiki/special:filepath/") && !upgraded.contains('?') {
+        format!("{upgraded}?width=200")
+    } else {
+        upgraded
+    }
+}
+
+fn format_anime_role(role: &str) -> String {
+    match role.trim().to_ascii_uppercase().as_str() {
+        "MAIN" => "Main".to_string(),
+        "SUPPORTING" => "Supporting".to_string(),
+        "BACKGROUND" => "Background".to_string(),
+        _ => role.trim().to_string(),
+    }
+}
+
+fn strip_anime_season_suffix(title: &str) -> Option<String> {
+    let trimmed = title.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    for marker in [
+        " 1st season",
+        " 2nd season",
+        " 3rd season",
+        " 4th season",
+        " 5th season",
+        " 6th season",
+        " season ",
+        " part ",
+    ] {
+        if let Some(idx) = lower.rfind(marker) {
+            let tail = lower[idx + marker.len()..].trim();
+            let valid_tail = marker.ends_with("season") || (!tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()));
+            if valid_tail && idx > 0 {
+                let base = trimmed[..idx].trim().trim_end_matches(':').trim_end_matches('-').trim();
+                if !base.is_empty() && base.len() < trimmed.len() {
+                    return Some(base.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Enrich full details + cast + trailer + regional/keyless watch providers for a selected item.
 pub async fn fetch_full_details(
     client: &Client,
@@ -1820,6 +2037,7 @@ pub async fn fetch_full_details(
 ) -> (MediaItem, WatchProvidersResult) {
     let mut item = seed.clone();
     item.ensure_stable_id();
+    let initial_starring = extract_starring_names(&item.overview);
     let mut providers = build_fallback_providers(&item, &settings.streaming_region);
 
     // 1. Optional TMDB enrichment when API key is configured and ID is a real TMDB ID (< 100M)
@@ -1865,7 +2083,7 @@ pub async fn fetch_full_details(
         enrich_from_tvmaze(client, &mut item).await;
     }
 
-    // 5. Keyless Wikidata (P345) + Wikipedia synopsis & runtime fallback
+    // 5a. Keyless Wikidata (P345) + Wikipedia synopsis & runtime fallback
     if (item.overview.is_empty()
         || item.overview.starts_with("Starring:")
         || item.runtime <= 0)
@@ -1874,9 +2092,30 @@ pub async fn fetch_full_details(
         enrich_from_wikidata_wikipedia(client, &mut item).await;
     }
 
+    // 5b. Keyless Wikidata cast enrichment (Movies, and fallback for TV/Anime if still empty)
+    if item.cast.is_empty() && !item.imdb_id.is_empty() {
+        enrich_cast_from_wikidata(client, &mut item, &initial_starring).await;
+    }
+
     // 6. Optional OMDb enrichment (RT / Metacritic / plot / IMDb rating)
     if !settings.omdb_api_key.trim().is_empty() && !item.imdb_id.is_empty() {
         enrich_from_omdb(client, settings.omdb_api_key.trim(), &mut item).await;
+    }
+
+    // 6b. Final safety net: populate cast from initial IMDb "Starring:" names if still empty
+    if item.cast.is_empty() && !initial_starring.is_empty() {
+        item.cast = initial_starring
+            .iter()
+            .take(12)
+            .map(|name| CastMember {
+                name: name.clone(),
+                character: String::new(),
+                profile_path: String::new(),
+                imdb_id: String::new(),
+            })
+            .collect();
+    } else if !item.cast.is_empty() && !initial_starring.is_empty() {
+        prioritize_cast_by_names(&mut item.cast, &initial_starring);
     }
 
     // 7. Keyless YouTube trailer fallback link if no direct video was returned
@@ -2095,6 +2334,8 @@ struct TvMazeExternals {
 struct TvMazeEmbedded {
     #[serde(default)]
     episodes: Vec<TvMazeEpisode>,
+    #[serde(default)]
+    cast: Vec<TvMazeCastEntry>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2111,7 +2352,8 @@ struct TvMazeSearchResult {
 #[derive(Debug, Deserialize)]
 struct TvMazeCastEntry {
     person: TvMazePerson,
-    character: TvMazeCharacter,
+    #[serde(default)]
+    character: Option<TvMazeCharacter>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2122,7 +2364,28 @@ struct TvMazePerson {
 
 #[derive(Debug, Deserialize)]
 struct TvMazeCharacter {
+    #[serde(default)]
     name: String,
+}
+
+fn tvmaze_cast_to_members(entries: Vec<TvMazeCastEntry>) -> Vec<CastMember> {
+    let raw = entries
+        .into_iter()
+        .map(|c| CastMember {
+            name: c.person.name,
+            character: c.character.map(|ch| ch.name).unwrap_or_default(),
+            profile_path: c
+                .person
+                .image
+                .and_then(|i| i.medium.or(i.original))
+                .map(|u| upgrade_http_to_https(&u))
+                .unwrap_or_default(),
+            imdb_id: String::new(),
+        })
+        .collect();
+    let mut deduped = dedup_cast_members(raw);
+    deduped.truncate(16);
+    deduped
 }
 
 fn tvmaze_show_to_item(show: TvMazeShow, db: Option<&Database>) -> MediaItem {
@@ -2167,6 +2430,7 @@ fn tvmaze_show_to_item(show: TvMazeShow, db: Option<&Database>) -> MediaItem {
 
     let mut season_counts: BTreeMap<i64, i64> = BTreeMap::new();
     let mut season_runtimes: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+    let mut cast_members: Vec<CastMember> = Vec::new();
     if let Some(emb) = show.embedded {
         for ep in emb.episodes {
             if ep.season > 0 {
@@ -2176,6 +2440,9 @@ fn tvmaze_show_to_item(show: TvMazeShow, db: Option<&Database>) -> MediaItem {
                     .or_default()
                     .push(ep.runtime.unwrap_or(0));
             }
+        }
+        if !emb.cast.is_empty() {
+            cast_members = tvmaze_cast_to_members(emb.cast);
         }
     }
 
@@ -2213,6 +2480,7 @@ fn tvmaze_show_to_item(show: TvMazeShow, db: Option<&Database>) -> MediaItem {
         season_episode_counts: counts_vec,
         season_episode_runtimes: runtimes_vec,
         origin_countries: countries,
+        cast: cast_members,
         ..Default::default()
     };
     item.ensure_stable_id();
@@ -2267,7 +2535,7 @@ async fn enrich_from_tvmaze(client: &Client, item: &mut MediaItem) {
         Some(s) => Some(s),
         None if !item.title.is_empty() => {
             let single_url = format!(
-                "https://api.tvmaze.com/singlesearch/shows?q={}&embed=episodes",
+                "https://api.tvmaze.com/singlesearch/shows?q={}&embed[]=episodes&embed[]=cast",
                 url_encode_component(&item.title)
             );
             get_json_with_retry::<TvMazeShow>(client, &single_url, 1)
@@ -2279,8 +2547,13 @@ async fn enrich_from_tvmaze(client: &Client, item: &mut MediaItem) {
 
     let Some(base_show) = show else { return };
     let show_id = base_show.id;
-    let full_show = if base_show.embedded.is_none() {
-        let full_url = format!("https://api.tvmaze.com/shows/{show_id}?embed=episodes");
+    let has_embedded_cast = base_show
+        .embedded
+        .as_ref()
+        .is_some_and(|e| !e.cast.is_empty());
+    let full_show = if base_show.embedded.is_none() || !has_embedded_cast {
+        let full_url =
+            format!("https://api.tvmaze.com/shows/{show_id}?embed[]=episodes&embed[]=cast");
         get_json_with_retry::<TvMazeShow>(client, &full_url, 1)
             .await
             .unwrap_or(base_show)
@@ -2294,19 +2567,7 @@ async fn enrich_from_tvmaze(client: &Client, item: &mut MediaItem) {
     if item.cast.is_empty() {
         let cast_url = format!("https://api.tvmaze.com/shows/{show_id}/cast");
         if let Ok(entries) = get_json_with_retry::<Vec<TvMazeCastEntry>>(client, &cast_url, 1).await {
-            item.cast = entries
-                .into_iter()
-                .take(14)
-                .map(|c| CastMember {
-                    name: c.person.name,
-                    character: c.character.name,
-                    profile_path: c
-                        .person
-                        .image
-                        .and_then(|i| i.medium.or(i.original))
-                        .unwrap_or_default(),
-                })
-                .collect();
+            item.cast = tvmaze_cast_to_members(entries);
         }
     }
 }
@@ -2385,6 +2646,8 @@ struct JikanCharacterEntry {
     character: JikanCharacterInfo,
     #[serde(default)]
     role: String,
+    #[serde(default)]
+    favorites: i64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2472,11 +2735,13 @@ async fn enrich_from_jikan(client: &Client, item: &mut MediaItem) {
     let mal_id = if let Some(id) = item.jikan_id {
         Some(id)
     } else if !item.title.is_empty() {
-        search_jikan_anime(client, &item.title)
-            .await
-            .into_iter()
-            .next()
-            .and_then(|a| a.jikan_id)
+        let mut results = search_jikan_anime(client, &item.title).await;
+        if results.is_empty()
+            && let Some(stripped) = strip_anime_season_suffix(&item.title)
+        {
+            results = search_jikan_anime(client, &stripped).await;
+        }
+        results.into_iter().next().and_then(|a| a.jikan_id)
     } else {
         None
     };
@@ -2489,30 +2754,41 @@ async fn enrich_from_jikan(client: &Client, item: &mut MediaItem) {
         }
         if item.cast.is_empty() {
             let chars_url = format!("https://api.jikan.moe/v4/anime/{id}/characters");
-            if let Ok(chars) =
+            if let Ok(mut chars) =
                 get_json_with_retry::<JikanCharactersResponse>(client, &chars_url, 1).await
             {
-                item.cast = chars
+                chars.data.sort_by(|a, b| {
+                    let ra = if a.role.eq_ignore_ascii_case("main") { 0 } else { 1 };
+                    let rb = if b.role.eq_ignore_ascii_case("main") { 0 } else { 1 };
+                    ra.cmp(&rb).then_with(|| b.favorites.cmp(&a.favorites))
+                });
+                let raw = chars
                     .data
                     .into_iter()
-                    .take(12)
                     .map(|c| CastMember {
                         name: c.character.name,
-                        character: c.role,
+                        character: format_anime_role(&c.role),
                         profile_path: c
                             .character
                             .images
                             .and_then(|i| i.jpg)
-                            .and_then(|j| j.image_url)
+                            .and_then(|j| j.image_url.or(j.large_image_url))
+                            .map(|u| upgrade_http_to_https(&u))
                             .unwrap_or_default(),
+                        imdb_id: String::new(),
                     })
                     .collect();
+                let mut deduped = dedup_cast_members(raw);
+                deduped.truncate(16);
+                item.cast = deduped;
             }
         }
     }
 
-    // AniList GraphQL fallback if overview or backdrop is still empty
-    if item.overview.is_empty() && !item.title.is_empty() {
+    // AniList GraphQL fallback if overview, backdrop, or cast is still empty
+    if (item.overview.is_empty() || item.backdrop_path.is_empty() || item.cast.is_empty())
+        && !item.title.is_empty()
+    {
         let anilist_results = search_anilist_anime(client, &item.title).await;
         if let Some(first) = anilist_results.into_iter().next() {
             merge_media_item_fields(item, &first);
@@ -2551,6 +2827,70 @@ struct AniListMedia {
     cover_image: Option<AniListCover>,
     banner_image: Option<String>,
     trailer: Option<AniListTrailer>,
+    characters: Option<AniListCharacterConnection>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AniListCharacterConnection {
+    #[serde(default)]
+    edges: Vec<AniListCharacterEdge>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AniListCharacterEdge {
+    #[serde(default)]
+    role: String,
+    node: Option<AniListCharacterNode>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AniListCharacterNode {
+    name: Option<AniListCharacterName>,
+    image: Option<AniListCharacterImage>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AniListCharacterName {
+    full: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AniListCharacterImage {
+    large: Option<String>,
+    medium: Option<String>,
+}
+
+fn parse_anilist_characters(conn: Option<AniListCharacterConnection>) -> Vec<CastMember> {
+    let Some(c) = conn else {
+        return Vec::new();
+    };
+    let mut edges = c.edges;
+    edges.sort_by_key(|e| match e.role.trim().to_ascii_uppercase().as_str() {
+        "MAIN" => 0,
+        "SUPPORTING" => 1,
+        _ => 2,
+    });
+    let raw = edges
+        .into_iter()
+        .filter_map(|e| {
+            let node = e.node?;
+            let name = node.name.and_then(|n| n.full).unwrap_or_default();
+            let profile_path = node
+                .image
+                .and_then(|img| img.large.or(img.medium))
+                .map(|u| upgrade_http_to_https(&u))
+                .unwrap_or_default();
+            Some(CastMember {
+                name,
+                character: format_anime_role(&e.role),
+                profile_path,
+                imdb_id: String::new(),
+            })
+        })
+        .collect();
+    let mut deduped = dedup_cast_members(raw);
+    deduped.truncate(16);
+    deduped
 }
 
 #[derive(Debug, Deserialize)]
@@ -2588,6 +2928,7 @@ fn anilist_to_item(m: AniListMedia) -> MediaItem {
         .and_then(|c| c.extra_large.or(c.large))
         .unwrap_or_default();
     let ep = m.episodes.unwrap_or(0);
+    let cast = parse_anilist_characters(m.characters);
     let trailer_url = m
         .trailer
         .and_then(|t| {
@@ -2617,6 +2958,7 @@ fn anilist_to_item(m: AniListMedia) -> MediaItem {
         season_episode_counts: if ep > 0 { vec![ep] } else { vec![] },
         trailer_url,
         anilist_id: Some(m.id),
+        cast,
         ..Default::default()
     };
     item.ensure_stable_id();
@@ -2691,6 +3033,15 @@ async fn search_anilist_anime(client: &Client, search: &str) -> Vec<MediaItem> {
           coverImage { extraLarge large }
           bannerImage
           trailer { id site }
+          characters(perPage: 16, sort: [ROLE, RELEVANCE, ID]) {
+            edges {
+              role
+              node {
+                name { full }
+                image { large medium }
+              }
+            }
+          }
         }
       }
     }"#;
@@ -2824,6 +3175,141 @@ async fn enrich_from_wikidata_wikipedia(client: &Client, item: &mut MediaItem) {
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct WikidataCastResponse {
+    results: WikidataCastResults,
+}
+
+#[derive(Debug, Deserialize)]
+struct WikidataCastResults {
+    #[serde(default)]
+    bindings: Vec<WikidataCastBinding>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WikidataCastBinding {
+    actor_label: Option<WikidataValue>,
+    char_label: Option<WikidataValue>,
+    role_name: Option<WikidataValue>,
+    image: Option<WikidataValue>,
+    actor_imdb_id: Option<WikidataValue>,
+}
+
+fn parse_wikidata_cast_json(resp: &WikidataCastResponse, lead_names: &[String]) -> Vec<CastMember> {
+    let raw: Vec<CastMember> = resp
+        .results
+        .bindings
+        .iter()
+        .filter_map(|b| {
+            let name = b.actor_label.as_ref()?.value.trim();
+            if name.is_empty() || is_wikidata_qid(name) {
+                return None;
+            }
+            let character = b
+                .role_name
+                .as_ref()
+                .map(|v| v.value.trim())
+                .filter(|s| !s.is_empty() && !is_wikidata_qid(s))
+                .or_else(|| {
+                    b.char_label
+                        .as_ref()
+                        .map(|v| v.value.trim())
+                        .filter(|s| !s.is_empty() && !is_wikidata_qid(s))
+                })
+                .unwrap_or("")
+                .to_string();
+            let profile_path = b
+                .image
+                .as_ref()
+                .map(|v| normalize_wikimedia_image_url(&v.value))
+                .unwrap_or_default();
+            let imdb_id = b
+                .actor_imdb_id
+                .as_ref()
+                .map(|v| v.value.trim())
+                .filter(|s| crate::models::is_valid_imdb_name_id(s))
+                .unwrap_or("")
+                .to_string();
+            Some(CastMember {
+                name: name.to_string(),
+                character,
+                profile_path,
+                imdb_id,
+            })
+        })
+        .collect();
+
+    let mut deduped = dedup_cast_members(raw);
+    prioritize_cast_by_names(&mut deduped, lead_names);
+    deduped.truncate(16);
+    deduped
+}
+
+async fn query_wikidata_cast_prop(
+    client: &Client,
+    imdb_id: &str,
+    prop: &str,
+    lead_names: &[String],
+) -> Vec<CastMember> {
+    let sparql = format!(
+        "SELECT ?actorLabel ?charLabel ?roleName ?image ?actorImdbId WHERE {{ \
+         ?work wdt:P345 \"{imdb_id}\" . \
+         ?work p:{prop} ?stmt . \
+         ?stmt ps:{prop} ?actor . \
+         OPTIONAL {{ ?stmt pq:P453 ?char . }} \
+         OPTIONAL {{ ?stmt pq:P4633 ?roleName . }} \
+         OPTIONAL {{ ?actor wdt:P18 ?image . }} \
+         OPTIONAL {{ ?actor wdt:P345 ?actorImdbId . }} \
+         SERVICE wikibase:label {{ bd:serviceParam wikibase:language \"en\". }} \
+         }} LIMIT 60"
+    );
+    let url = format!(
+        "https://query.wikidata.org/sparql?format=json&query={}",
+        url_encode_component(&sparql)
+    );
+    log::info!("[WikidataCast] GET {url} (prop={prop})");
+    let resp = match client
+        .get(&url)
+        .header("Accept", "application/sparql-results+json")
+        .header("User-Agent", USER_AGENT)
+        .timeout(Duration::from_secs(8))
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            log::warn!("[WikidataCast] Request failed for {imdb_id} ({prop}): {err}");
+            return Vec::new();
+        }
+    };
+    if !resp.status().is_success() {
+        log::warn!("[WikidataCast] HTTP {} for {imdb_id} ({prop})", resp.status());
+        return Vec::new();
+    }
+    let parsed = match resp.json::<WikidataCastResponse>().await {
+        Ok(p) => p,
+        Err(err) => {
+            log::warn!("[WikidataCast] JSON parse error for {imdb_id} ({prop}): {err}");
+            return Vec::new();
+        }
+    };
+    parse_wikidata_cast_json(&parsed, lead_names)
+}
+
+async fn enrich_cast_from_wikidata(client: &Client, item: &mut MediaItem, lead_names: &[String]) {
+    let Some(clean_imdb) = sanitize_imdb_id(&item.imdb_id) else {
+        return;
+    };
+    let mut cast = query_wikidata_cast_prop(client, &clean_imdb, "P161", lead_names).await;
+    if cast.is_empty() && item.is_anime {
+        cast = query_wikidata_cast_prop(client, &clean_imdb, "P725", lead_names).await;
+    }
+    if !cast.is_empty() {
+        item.cast = cast;
+    }
+}
+
 // ============================================================================
 // Optional OMDb Enricher
 // ============================================================================
@@ -2916,6 +3402,7 @@ async fn enrich_from_omdb(client: &Client, api_key: &str, item: &mut MediaItem) 
                 name: name.trim().to_string(),
                 character: String::new(),
                 profile_path: String::new(),
+                imdb_id: String::new(),
             })
             .collect();
     }
@@ -3502,5 +3989,269 @@ mod tests {
         assert!(titles.contains(&"Interstellar"));
         assert!(titles.contains(&"Inception"));
         assert!(!titles.contains(&"Dune: Part Two"));
+    }
+
+    #[test]
+    fn completed_titles_appear_in_search_preserve_identity_and_stay_hidden_in_discover() {
+        use crate::models::WatchStatus;
+
+        let dir = std::env::temp_dir().join("cinevault_completed_search_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Database::open(&dir.join("test.db")).unwrap();
+
+        let completed_series = LibraryEntry {
+            tmdb_id: 66732,
+            media_type: "tv".into(),
+            title: "Stranger Things".into(),
+            imdb_id: "tt4574334".into(),
+            release_year: "2016".into(),
+            poster_path: "https://img/st.jpg".into(),
+            genres: vec!["Sci-Fi".into(), "Drama".into()],
+            status: WatchStatus::Completed,
+            ..Default::default()
+        };
+        let completed_movie = LibraryEntry {
+            tmdb_id: 157336,
+            media_type: "movie".into(),
+            title: "Interstellar".into(),
+            imdb_id: "tt0816692".into(),
+            release_year: "2014".into(),
+            poster_path: "https://img/inter.jpg".into(),
+            genres: vec!["Sci-Fi".into()],
+            status: WatchStatus::Completed,
+            ..Default::default()
+        };
+        let completed_anime = LibraryEntry {
+            tmdb_id: 0,
+            media_type: "tv".into(),
+            title: "Death Note".into(),
+            imdb_id: String::new(),
+            release_year: "2006".into(),
+            poster_path: "https://img/dn.jpg".into(),
+            genres: vec!["Animation".into(), "Mystery".into()],
+            is_anime: true,
+            status: WatchStatus::Completed,
+            ..Default::default()
+        };
+        let library = vec![
+            completed_series.clone(),
+            completed_movie.clone(),
+            completed_anime.clone(),
+        ];
+        for e in &library {
+            let mut copy = e.clone();
+            db.upsert_library_entry(&mut copy).unwrap();
+        }
+        let status_index = db.build_status_index().unwrap();
+
+        // 1. Local instant search returns Completed Movie, Web Series, and Anime by name/prefix
+        let st_local = search_local_instant("stranger", &[], &library);
+        assert!(st_local.iter().any(|i| i.title == "Stranger Things"));
+        let mv_local = search_local_instant("interstel", &[], &library);
+        assert!(mv_local.iter().any(|i| i.title == "Interstellar"));
+        let an_local = search_local_instant("death n", &[], &library);
+        assert!(an_local.iter().any(|i| i.title == "Death Note"));
+
+        // 2. Deduplication with a richer remote hit preserves imdb_id / real tmdb_id
+        let remote_stranger = MediaItem {
+            tmdb_id: 200000001, // synthetic remote id
+            media_type: "tv".into(),
+            title: "Stranger Things".into(),
+            imdb_id: String::new(),
+            release_year: "2016".into(),
+            poster_path: "https://img/st_hd.jpg".into(),
+            overview: "A richer remote overview that wins richness comparison.".into(),
+            imdb_rating: 8.7,
+            popularity: 95.0,
+            ..Default::default()
+        };
+        let merged = rank_and_filter_search_results(
+            "stranger things",
+            vec![completed_series.to_media_item(), remote_stranger],
+        );
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].title, "Stranger Things");
+        assert_eq!(merged[0].imdb_id, "tt4574334");
+        assert_eq!(merged[0].tmdb_id, 66732);
+        assert_eq!(
+            status_index.status_for(merged[0].tmdb_id, &merged[0].media_type, &merged[0].imdb_id),
+            Some(WatchStatus::Completed)
+        );
+        assert_eq!(merged[0].category(), MediaCategory::WebSeries);
+
+        // 3. Keyless/synthetic completed entry resolves via status_for_item title/year fallback
+        let remote_death_note = MediaItem {
+            tmdb_id: 999999999,
+            media_type: "tv".into(),
+            title: "Death Note".into(),
+            imdb_id: String::new(),
+            release_year: "2006".into(),
+            is_anime: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            status_index.status_for_item(&remote_death_note),
+            Some(WatchStatus::Completed)
+        );
+
+        // 4. Discover / similar-genre set still hides Completed titles
+        let sim = build_similar_genre_set(
+            vec![completed_series.to_media_item()],
+            Vec::new(),
+            MediaGenre::SciFi,
+            false,
+            "",
+            0,
+            &status_index,
+            10,
+        );
+        assert!(sim.all.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_starring_names_parses_dedups_and_ignores_prose() {
+        assert_eq!(
+            extract_starring_names(
+                "Starring: Matthew McConaughey, Anne Hathaway, Matthew McConaughey,  "
+            ),
+            vec!["Matthew McConaughey", "Anne Hathaway"]
+        );
+        assert!(extract_starring_names("A team of explorers travel through a wormhole.").is_empty());
+        assert!(extract_starring_names("").is_empty());
+    }
+
+    #[test]
+    fn dedup_cast_members_keeps_richest_duplicate() {
+        let out = dedup_cast_members(vec![
+            CastMember {
+                name: "Anne Hathaway".into(),
+                character: String::new(),
+                profile_path: String::new(),
+                imdb_id: String::new(),
+            },
+            CastMember {
+                name: "anne hathaway".into(),
+                character: "Amelia Brand".into(),
+                profile_path: "http://example.com/anne.jpg".into(),
+                imdb_id: "nm0004266".into(),
+            },
+            CastMember {
+                name: "   ".into(),
+                character: "Ghost".into(),
+                profile_path: String::new(),
+                imdb_id: String::new(),
+            },
+        ]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].name, "Anne Hathaway");
+        assert_eq!(out[0].character, "Amelia Brand");
+        assert_eq!(out[0].profile_path, "https://example.com/anne.jpg");
+        assert_eq!(out[0].imdb_id, "nm0004266");
+    }
+
+    #[test]
+    fn prioritize_cast_by_names_puts_leads_first_preserving_rest() {
+        let mut cast = vec![
+            CastMember { name: "Actor D".into(), ..Default::default() },
+            CastMember { name: "Jessica Chastain".into(), ..Default::default() },
+            CastMember { name: "Actor E".into(), ..Default::default() },
+            CastMember { name: "Matthew McConaughey".into(), ..Default::default() },
+        ];
+        prioritize_cast_by_names(
+            &mut cast,
+            &["Matthew McConaughey".into(), "Jessica Chastain".into()],
+        );
+        let names: Vec<&str> = cast.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["Matthew McConaughey", "Jessica Chastain", "Actor D", "Actor E"]
+        );
+    }
+
+    #[test]
+    fn wikidata_cast_parser_skips_qids_drops_svg_and_rewrites_filepath() {
+        let json = r#"{
+            "results": {
+                "bindings": [
+                    {
+                        "actorLabel": { "value": "Q12345" },
+                        "charLabel": { "value": "John Brand" }
+                    },
+                    {
+                        "actorLabel": { "value": "Anne Hathaway" },
+                        "charLabel": { "value": "Amelia Brand" },
+                        "image": { "value": "http://commons.wikimedia.org/wiki/Special:FilePath/Anne.jpg" },
+                        "actorImdbId": { "value": "nm0004266" }
+                    },
+                    {
+                        "actorLabel": { "value": "Matt Damon" },
+                        "roleName": { "value": "Dr. Mann" },
+                        "charLabel": { "value": "Q9999" },
+                        "image": { "value": "http://commons.wikimedia.org/wiki/Special:FilePath/Logo.svg" },
+                        "actorImdbId": { "value": "tt0816692" }
+                    }
+                ]
+            }
+        }"#;
+        let resp: WikidataCastResponse = serde_json::from_str(json).unwrap();
+        let cast = parse_wikidata_cast_json(&resp, &[]);
+        assert_eq!(cast.len(), 2);
+        assert_eq!(cast[0].name, "Anne Hathaway");
+        assert_eq!(cast[0].character, "Amelia Brand");
+        assert_eq!(cast[0].imdb_id, "nm0004266");
+        assert_eq!(
+            cast[0].profile_path,
+            "https://commons.wikimedia.org/wiki/Special:FilePath/Anne.jpg?width=200"
+        );
+        assert_eq!(cast[1].name, "Matt Damon");
+        assert_eq!(cast[1].character, "Dr. Mann");
+        assert!(cast[1].imdb_id.is_empty());
+        assert!(cast[1].profile_path.is_empty());
+    }
+
+    #[test]
+    fn anilist_characters_parser_maps_roles_and_falls_back_to_medium() {
+        let json = r#"{
+            "edges": [
+                {
+                    "role": "SUPPORTING",
+                    "node": {
+                        "name": { "full": "Misa Amane" },
+                        "image": { "large": null, "medium": "http://img.anilist.co/misa_m.jpg" }
+                    }
+                },
+                {
+                    "role": "MAIN",
+                    "node": {
+                        "name": { "full": "Light Yagami" },
+                        "image": { "large": "https://img.anilist.co/light_l.jpg", "medium": "https://img.anilist.co/light_m.jpg" }
+                    }
+                }
+            ]
+        }"#;
+        let conn: AniListCharacterConnection = serde_json::from_str(json).unwrap();
+        let cast = parse_anilist_characters(Some(conn));
+        assert_eq!(cast.len(), 2);
+        assert_eq!(cast[0].name, "Light Yagami");
+        assert_eq!(cast[0].character, "Main");
+        assert_eq!(cast[0].profile_path, "https://img.anilist.co/light_l.jpg");
+        assert_eq!(cast[1].name, "Misa Amane");
+        assert_eq!(cast[1].character, "Supporting");
+        assert_eq!(cast[1].profile_path, "https://img.anilist.co/misa_m.jpg");
+    }
+
+    #[test]
+    fn http_to_https_upgrade_is_idempotent() {
+        assert_eq!(
+            upgrade_http_to_https("http://static.tvmaze.com/uploads/images/medium_portrait/1.jpg"),
+            "https://static.tvmaze.com/uploads/images/medium_portrait/1.jpg"
+        );
+        assert_eq!(
+            upgrade_http_to_https("https://static.tvmaze.com/uploads/images/medium_portrait/1.jpg"),
+            "https://static.tvmaze.com/uploads/images/medium_portrait/1.jpg"
+        );
+        assert_eq!(upgrade_http_to_https(""), "");
     }
 }

@@ -46,7 +46,7 @@ pub fn render_shelf_poster_card(
     rt: &tokio::runtime::Handle,
     client: &reqwest::Client,
     tx: &tokio::sync::mpsc::UnboundedSender<AppEvent>,
-) -> Option<MediaItem> {
+) -> Option<(MediaItem, Rect)> {
     let poster_h = (card_w * 1.5).round();
     let pad_x = 8.0;
     let inner_w = (card_w - pad_x * 2.0).max(36.0);
@@ -249,7 +249,7 @@ pub fn render_shelf_poster_card(
     }
 
     if card_resp.clicked() {
-        Some(item.clone())
+        Some((item.clone(), poster_rect))
     } else {
         None
     }

@@ -35,6 +35,139 @@ use crate::ui::update_modal::{
 use crate::updater::{self, UpdateRelease};
 
 const APP_LOGO_PNG: &[u8] = include_bytes!("../assets/cinevault_logo.png");
+const DETAILS_OPEN_DURATION: Duration = Duration::from_millis(310);
+const DETAILS_CLOSE_DURATION: Duration = Duration::from_millis(260);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DetailsTransitionPhase {
+    Opening,
+    Settled,
+    Closing,
+}
+
+#[derive(Debug, Clone)]
+struct DetailsTransition {
+    phase: DetailsTransitionPhase,
+    /// Anchor rect on the originating screen (used on Open and kept as return target on Close).
+    return_anchor_rect: Rect,
+    return_anchor_rounding: f32,
+    /// Active animation anchor (matches `return_anchor_rect` normally; uses the clicked
+    /// `More in {Genre}` poster rect when opening a nested item).
+    active_anchor_rect: Rect,
+    active_anchor_rounding: f32,
+    /// Snapshot poster/backdrop URL for smooth crossfade during open/close.
+    poster_url: String,
+    /// `0.0` = collapsed inside anchor rect, `1.0` = full-screen Details view.
+    start_progress: f32,
+    started_at: Instant,
+    has_real_anchor: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DetailsTransitionFrame {
+    cur_rect: Rect,
+    cur_rounding: f32,
+    scale: f32,
+    translation: Vec2,
+    local_clip_h: f32,
+    poster_alpha: u8,
+    scrim_alpha: u8,
+}
+
+fn details_ease_out_cubic(t: f32) -> f32 {
+    let c = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - c).powi(3)
+}
+
+fn lerp_rect(a: Rect, b: Rect, t: f32) -> Rect {
+    Rect::from_min_max(
+        Pos2::new(
+            a.min.x + (b.min.x - a.min.x) * t,
+            a.min.y + (b.min.y - a.min.y) * t,
+        ),
+        Pos2::new(
+            a.max.x + (b.max.x - a.max.x) * t,
+            a.max.y + (b.max.y - a.max.y) * t,
+        ),
+    )
+}
+
+fn fallback_details_anchor(screen: Rect) -> Rect {
+    Rect::from_center_size(screen.center(), Vec2::new(120.0, 180.0))
+}
+
+fn is_valid_anchor_rect(rect: Rect, screen: Rect) -> bool {
+    rect.width().is_finite()
+        && rect.height().is_finite()
+        && rect.min.x.is_finite()
+        && rect.min.y.is_finite()
+        && rect.width() >= 12.0
+        && rect.height() >= 12.0
+        && rect.intersects(screen.expand(40.0))
+}
+
+fn compute_details_transition_frame(
+    anchor: Rect,
+    screen: Rect,
+    anchor_rounding: f32,
+    progress: f32,
+) -> DetailsTransitionFrame {
+    let p = progress.clamp(0.0, 1.0);
+    let safe_anchor = if is_valid_anchor_rect(anchor, screen) {
+        anchor
+    } else {
+        fallback_details_anchor(screen)
+    };
+    let cur_rect = lerp_rect(safe_anchor, screen, p);
+    let cur_rounding = (anchor_rounding * (1.0 - p)).max(0.0);
+    let screen_w = screen.width().max(1.0);
+    let screen_h = screen.height().max(1.0);
+    let scale = (cur_rect.width() / screen_w).clamp(0.05, 1.0);
+    let translation = Vec2::new(
+        cur_rect.min.x - screen.min.x * scale,
+        cur_rect.min.y - screen.min.y * scale,
+    );
+    let local_clip_h = (cur_rect.height() / scale).clamp(1.0, screen_h * 2.0);
+    let poster_alpha = if p >= 0.45 {
+        0
+    } else {
+        let fade = 1.0 - (p / 0.45);
+        (255.0 * fade * fade).round().clamp(0.0, 255.0) as u8
+    };
+    let scrim_alpha = (215.0 * p).round().clamp(0.0, 215.0) as u8;
+    DetailsTransitionFrame {
+        cur_rect,
+        cur_rounding,
+        scale,
+        translation,
+        local_clip_h,
+        poster_alpha,
+        scrim_alpha,
+    }
+}
+
+fn current_transition_progress(tr: &DetailsTransition, now: Instant) -> f32 {
+    let elapsed = now.saturating_duration_since(tr.started_at).as_secs_f32();
+    match tr.phase {
+        DetailsTransitionPhase::Settled => 1.0,
+        DetailsTransitionPhase::Opening => {
+            let raw_t = (elapsed / DETAILS_OPEN_DURATION.as_secs_f32()).clamp(0.0, 1.0);
+            tr.start_progress + (1.0 - tr.start_progress) * details_ease_out_cubic(raw_t)
+        }
+        DetailsTransitionPhase::Closing => {
+            let raw_t = (elapsed / DETAILS_CLOSE_DURATION.as_secs_f32()).clamp(0.0, 1.0);
+            tr.start_progress * (1.0 - details_ease_out_cubic(raw_t))
+        }
+    }
+}
+
+fn pick_transition_poster_url(item: &MediaItem) -> String {
+    if !item.poster_path.trim().is_empty() {
+        item.poster_path.clone()
+    } else {
+        item.backdrop_path.clone()
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveTab {
@@ -71,6 +204,7 @@ pub struct CineVaultApp {
     trending_list: TrendingListState,
     library_state: LibraryState,
     details: Option<DetailsState>,
+    details_transition: Option<DetailsTransition>,
     details_scroll_epoch: u64,
     details_scroll_to_top: bool,
     status_sheet_item: Option<MediaItem>,
@@ -100,6 +234,9 @@ pub struct CineVaultApp {
     // Embedded header brand logo texture
     app_logo_texture: Option<egui::TextureHandle>,
     app_logo_load_failed: bool,
+
+    // Session cache for resolved actor IMDb nm* IDs (normalized_name -> nm_id)
+    cast_imdb_cache: std::collections::HashMap<String, String>,
 
     toast: Option<ToastBanner>,
 }
@@ -169,6 +306,7 @@ impl CineVaultApp {
             trending_list: TrendingListState::default(),
             library_state: LibraryState::default(),
             details: None,
+            details_transition: None,
             details_scroll_epoch: 0,
             details_scroll_to_top: false,
             status_sheet_item: None,
@@ -189,6 +327,7 @@ impl CineVaultApp {
             update_check_in_flight: false,
             app_logo_texture: None,
             app_logo_load_failed: false,
+            cast_imdb_cache: std::collections::HashMap::new(),
             toast: None,
         };
 
@@ -646,18 +785,86 @@ impl CineVaultApp {
                 self.search_page.recent_searches.clear();
                 self.persist_recent_searches();
             }
-            SearchPageAction::OpenDetails(item) => {
+            SearchPageAction::OpenDetails(item, origin) => {
                 let q = self.search_page.query.trim().to_string();
                 if !q.is_empty() {
                     record_recent_search(&mut self.search_page.recent_searches, &q);
                     self.persist_recent_searches();
                 }
-                self.open_details_for(item, Some(ctx.clone()));
+                let (rect, rounding) = match origin {
+                    Some((r, rad)) => (Some(r), rad),
+                    None => (None, 10.0),
+                };
+                self.open_details_from_rect(item, rect, rounding, Some(ctx.clone()));
             }
         }
     }
 
+    fn reset_zoom_layer_transform(&self, ctx: &egui::Context, epoch: u64) {
+        ctx.set_transform_layer(
+            egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::unique(("details_zoom_layer", epoch)),
+            ),
+            egui::emath::TSTransform::IDENTITY,
+        );
+    }
+
+    fn clear_details_and_transition(&mut self, ctx: &egui::Context) {
+        self.reset_zoom_layer_transform(ctx, self.details_scroll_epoch);
+        self.details = None;
+        self.details_transition = None;
+    }
+
+    #[cfg(test)]
     fn open_details_for(&mut self, item: MediaItem, egui_ctx: Option<egui::Context>) {
+        self.open_details_from_rect(item, None, 10.0, egui_ctx);
+    }
+
+    fn open_details_from_origin(
+        &mut self,
+        item: MediaItem,
+        origin: Option<(Rect, f32)>,
+        egui_ctx: Option<egui::Context>,
+    ) {
+        let (rect, rounding) = match origin {
+            Some((r, rad)) => (Some(r), rad),
+            None => (None, 10.0),
+        };
+        self.open_details_from_rect(item, rect, rounding, egui_ctx);
+    }
+
+    fn open_details_from_rect(
+        &mut self,
+        item: MediaItem,
+        source_rect: Option<Rect>,
+        rounding: f32,
+        egui_ctx: Option<egui::Context>,
+    ) {
+        let prev_epoch = self.details_scroll_epoch;
+        let existing_return = if self.details.is_some() {
+            self.details_transition
+                .as_ref()
+                .map(|t| (t.return_anchor_rect, t.return_anchor_rounding, t.has_real_anchor))
+        } else {
+            None
+        };
+
+        let screen = egui_ctx
+            .as_ref()
+            .map(egui::Context::content_rect)
+            .unwrap_or_else(|| Rect::from_min_size(Pos2::ZERO, Vec2::new(412.0, 915.0)));
+        let (active_anchor_rect, active_anchor_rounding, has_real_anchor) = match source_rect {
+            Some(r) if is_valid_anchor_rect(r, screen) => (r, rounding.max(0.0), true),
+            _ => (fallback_details_anchor(screen), rounding.max(0.0), false),
+        };
+        let (return_anchor_rect, return_anchor_rounding, ret_has_real) = existing_return
+            .unwrap_or((active_anchor_rect, active_anchor_rounding, has_real_anchor));
+
+        if let Some(ctx) = &egui_ctx {
+            self.reset_zoom_layer_transform(ctx, prev_epoch);
+        }
+
         self.details_scroll_epoch = self.details_scroll_epoch.wrapping_add(1);
         self.details_scroll_to_top = true;
         if let Some(ctx) = &egui_ctx {
@@ -681,11 +888,26 @@ impl CineVaultApp {
             .flatten();
         let fallback_providers =
             media_service::build_fallback_providers(&item, &self.settings.streaming_region);
+        let poster_url = pick_transition_poster_url(&item);
         self.details = Some(DetailsState::open(
             item.clone(),
             existing,
             fallback_providers,
         ));
+        self.details_transition = Some(DetailsTransition {
+            phase: DetailsTransitionPhase::Opening,
+            return_anchor_rect,
+            return_anchor_rounding,
+            active_anchor_rect,
+            active_anchor_rounding,
+            poster_url,
+            start_progress: 0.0,
+            started_at: Instant::now(),
+            has_real_anchor: ret_has_real || has_real_anchor,
+        });
+        if let Some(ctx) = &egui_ctx {
+            ctx.request_repaint();
+        }
 
         let client = self.client.clone();
         let db = self.db.clone();
@@ -1076,6 +1298,32 @@ impl CineVaultApp {
                         det.is_loading = false;
                     }
                     self.show_toast(error, true);
+                }
+                AppEvent::CastImdbResolved {
+                    name_key,
+                    imdb_id,
+                    url,
+                } => {
+                    if let Some(id) = imdb_id
+                        && crate::models::is_valid_imdb_name_id(&id)
+                    {
+                        self.cast_imdb_cache.insert(name_key.clone(), id.clone());
+                        if let Some(det) = &mut self.details {
+                            for m in &mut det.item.cast {
+                                if m.name.trim().to_ascii_lowercase() == name_key
+                                    && m.imdb_id.is_empty()
+                                {
+                                    m.imdb_id = id.clone();
+                                }
+                            }
+                        }
+                    }
+                    if let Some(det) = &mut self.details
+                        && det.resolving_cast_key.as_deref() == Some(name_key.as_str())
+                    {
+                        det.resolving_cast_key = None;
+                    }
+                    android_bridge::open_external_url(&url);
                 }
                 AppEvent::ImageDecoded {
                     url,
@@ -1468,7 +1716,17 @@ impl CineVaultApp {
                 }
                 let mut wordmark_job = egui::text::LayoutJob::default();
                 wordmark_job.append(
-                    "CINEVAULT",
+                    "CINE",
+                    0.0,
+                    egui::text::TextFormat {
+                        font_id: egui::FontId::proportional(18.0),
+                        color: theme::TEXT_PRIMARY,
+                        extra_letter_spacing: 2.0,
+                        ..Default::default()
+                    },
+                );
+                wordmark_job.append(
+                    "VAULT",
                     0.0,
                     egui::text::TextFormat {
                         font_id: egui::FontId::proportional(18.0),
@@ -1596,7 +1854,7 @@ impl CineVaultApp {
                 );
 
                 if search_resp.clicked() {
-                    self.details = None;
+                    self.clear_details_and_transition(ctx);
                     self.search_page.open = true;
                     self.search_page.needs_focus = true;
                     self.search_page.scroll_to_top = true;
@@ -1605,7 +1863,7 @@ impl CineVaultApp {
                 }
 
                 if filter_resp.clicked() {
-                    self.details = None;
+                    self.clear_details_and_transition(ctx);
                     match self.active_tab {
                         ActiveTab::Library => {
                             if !self.library_state.show_filters {
@@ -1628,7 +1886,7 @@ impl CineVaultApp {
                 if gear_resp.clicked() {
                     self.search_page.open = false;
                     self.abort_and_bump_search_seq();
-                    self.details = None;
+                    self.clear_details_and_transition(ctx);
                     if self.active_tab == ActiveTab::Settings {
                         self.active_tab = self.last_non_settings_tab;
                     } else {
@@ -1717,7 +1975,7 @@ impl CineVaultApp {
                         );
 
                         if btn_resp.clicked() {
-                            self.details = None;
+                            self.clear_details_and_transition(ctx);
                             self.trending_list_open = false;
                             if self.search_page.open {
                                 self.search_page.open = false;
@@ -1793,6 +2051,50 @@ impl CineVaultApp {
             }
         }
     }
+    fn begin_close_details(&mut self, ctx: &egui::Context) {
+        if self.details.is_none() {
+            return;
+        }
+        let now = Instant::now();
+        let screen = ctx.content_rect();
+        let updated_poster = self
+            .details
+            .as_ref()
+            .map(|d| pick_transition_poster_url(&d.item))
+            .unwrap_or_default();
+
+        match self.details_transition.as_mut() {
+            Some(tr) => {
+                if tr.phase == DetailsTransitionPhase::Closing {
+                    return;
+                }
+                let cur_progress = current_transition_progress(tr, now);
+                tr.phase = DetailsTransitionPhase::Closing;
+                tr.active_anchor_rect = tr.return_anchor_rect;
+                tr.active_anchor_rounding = tr.return_anchor_rounding;
+                tr.start_progress = cur_progress.clamp(0.0, 1.0);
+                tr.started_at = now;
+                if !updated_poster.is_empty() {
+                    tr.poster_url = updated_poster;
+                }
+            }
+            None => {
+                let fallback = fallback_details_anchor(screen);
+                self.details_transition = Some(DetailsTransition {
+                    phase: DetailsTransitionPhase::Closing,
+                    return_anchor_rect: fallback,
+                    return_anchor_rounding: 10.0,
+                    active_anchor_rect: fallback,
+                    active_anchor_rounding: 10.0,
+                    poster_url: updated_poster,
+                    start_progress: 1.0,
+                    started_at: now,
+                    has_real_anchor: false,
+                });
+            }
+        }
+        ctx.request_repaint();
+    }
 }
 
 impl eframe::App for CineVaultApp {
@@ -1806,26 +2108,90 @@ impl eframe::App for CineVaultApp {
         let ppp = ctx.pixels_per_point();
         let top_pad = insets.top_dp(ppp);
         let bottom_pad = insets.bottom_dp(ppp);
+        let screen_rect = ctx.content_rect();
 
-        // Bottom Navigation Bar (Fixed at bottom of both Discover Home & Trending List views)
+        // Determine current container-transform transition state
+        let now = Instant::now();
+        let mut active_transition_frame: Option<(DetailsTransitionFrame, String, u64)> = None;
+        let mut should_request_anim_repaint = false;
+
+        if self.details.is_some()
+            && let Some(tr) = self.details_transition.as_mut()
+        {
+            match tr.phase {
+                DetailsTransitionPhase::Opening => {
+                    let elapsed = now.saturating_duration_since(tr.started_at).as_secs_f32();
+                    let raw_t = (elapsed / DETAILS_OPEN_DURATION.as_secs_f32()).clamp(0.0, 1.0);
+                    let progress = tr.start_progress
+                        + (1.0 - tr.start_progress) * details_ease_out_cubic(raw_t);
+                    if raw_t >= 1.0 {
+                        tr.phase = DetailsTransitionPhase::Settled;
+                        self.reset_zoom_layer_transform(&ctx, self.details_scroll_epoch);
+                    } else {
+                        let frame = compute_details_transition_frame(
+                            tr.active_anchor_rect,
+                            screen_rect,
+                            tr.active_anchor_rounding,
+                            progress,
+                        );
+                        active_transition_frame =
+                            Some((frame, tr.poster_url.clone(), self.details_scroll_epoch));
+                        should_request_anim_repaint = true;
+                    }
+                }
+                DetailsTransitionPhase::Closing => {
+                    let elapsed = now.saturating_duration_since(tr.started_at).as_secs_f32();
+                    let raw_t = (elapsed / DETAILS_CLOSE_DURATION.as_secs_f32()).clamp(0.0, 1.0);
+                    let progress = tr.start_progress * (1.0 - details_ease_out_cubic(raw_t));
+                    if raw_t >= 1.0 {
+                        let epoch = self.details_scroll_epoch;
+                        self.details = None;
+                        self.details_transition = None;
+                        self.reset_zoom_layer_transform(&ctx, epoch);
+                    } else {
+                        let frame = compute_details_transition_frame(
+                            tr.active_anchor_rect,
+                            screen_rect,
+                            tr.active_anchor_rounding,
+                            progress,
+                        );
+                        active_transition_frame =
+                            Some((frame, tr.poster_url.clone(), self.details_scroll_epoch));
+                        should_request_anim_repaint = true;
+                    }
+                }
+                DetailsTransitionPhase::Settled => {
+                    self.reset_zoom_layer_transform(&ctx, self.details_scroll_epoch);
+                }
+            }
+        }
+
+        let details_animating = active_transition_frame.is_some();
+        let details_settled = self.details.is_some() && !details_animating;
+        let search_open = self.search_page.open && !details_settled;
+        let show_home_top_bar = !details_settled
+            && !search_open
+            && !(self.active_tab == ActiveTab::Discover && self.trending_list_open);
+
+        // Bottom Navigation Bar (Fixed at bottom of underlying screens & settled Details view)
         egui::Panel::bottom("mobile_bottom_nav")
             .frame(egui::Frame::NONE)
             .show(ui, |ui| {
+                if details_animating {
+                    ui.disable();
+                }
                 self.render_bottom_nav(ui, &ctx, bottom_pad);
             });
 
         // Global Top Header Bar (replaced by Search header on Search page, hidden on Details/Trending)
-        let details_open = self.details.is_some();
-        let search_open = self.search_page.open && !details_open;
-        let show_home_top_bar = !details_open
-            && !search_open
-            && !(self.active_tab == ActiveTab::Discover && self.trending_list_open);
-
         let mut pending_search_action: Option<SearchPageAction> = None;
         if search_open {
             egui::Panel::top("dedicated_search_top_header")
                 .frame(egui::Frame::NONE)
                 .show(ui, |ui| {
+                    if details_animating {
+                        ui.disable();
+                    }
                     pending_search_action =
                         render_search_header(ui, &mut self.search_page, top_pad);
                 });
@@ -1833,6 +2199,9 @@ impl eframe::App for CineVaultApp {
             egui::Panel::top("global_top_header")
                 .frame(egui::Frame::NONE)
                 .show(ui, |ui| {
+                    if details_animating {
+                        ui.disable();
+                    }
                     self.render_top_search_bar(ui, &ctx, top_pad);
                 });
         }
@@ -1841,7 +2210,7 @@ impl eframe::App for CineVaultApp {
             .frame(
                 egui::Frame::central_panel(ui.style())
                     .fill(theme::BG_WINDOW)
-                    .inner_margin(if details_open {
+                    .inner_margin(if details_settled {
                         egui::Margin::ZERO
                     } else {
                         egui::Margin {
@@ -1857,9 +2226,12 @@ impl eframe::App for CineVaultApp {
                     }),
             )
             .show(ui, |ui| {
+                if details_animating {
+                    ui.disable();
+                }
 
                 // Optional inline toast notification banner (Details uses floating Area below)
-                if !details_open
+                if !details_settled
                     && let Some(toast) = &self.toast
                 {
                     let (bg, fg) = if toast.is_error {
@@ -1879,7 +2251,7 @@ impl eframe::App for CineVaultApp {
                     ui.add_space(8.0);
                 }
 
-                let scroll_salt = if self.details.is_some() {
+                let scroll_salt = if details_settled {
                     egui::Id::unique(("details_scroll", self.details_scroll_epoch))
                 } else if search_open {
                     egui::Id::unique("search_page_scroll")
@@ -1893,7 +2265,7 @@ impl eframe::App for CineVaultApp {
                     egui::Id::unique("settings_scroll")
                 };
                 let mut scroll_area = egui::ScrollArea::vertical().id_salt(scroll_salt);
-                if self.details.is_some() && self.details_scroll_to_top {
+                if details_settled && self.details_scroll_to_top {
                     scroll_area = scroll_area.vertical_scroll_offset(0.0);
                     self.details_scroll_to_top = false;
                 } else if search_open && self.search_page.scroll_to_top {
@@ -1921,7 +2293,9 @@ impl eframe::App for CineVaultApp {
                             return;
                         }
 
-                        if let Some(det_state) = &mut self.details {
+                        if details_settled
+                            && let Some(det_state) = &mut self.details
+                        {
                             if let Some(det_act) = render_details_view(
                                 ui,
                                 det_state,
@@ -1934,10 +2308,93 @@ impl eframe::App for CineVaultApp {
                             ) {
                                 match det_act {
                                     DetailsAction::Back => {
-                                        self.details = None;
+                                        self.begin_close_details(&ctx);
                                     }
-                                    DetailsAction::OpenDetails(next_item) => {
-                                        self.open_details_for(next_item, Some(ctx.clone()));
+                                    DetailsAction::OpenDetails(next_item, origin) => {
+                                        self.open_details_from_origin(
+                                            next_item,
+                                            origin,
+                                            Some(ctx.clone()),
+                                        );
+                                    }
+                                    DetailsAction::OpenCastImdb(member) => {
+                                        let name = member.name.trim().to_string();
+                                        let name_key = name.to_ascii_lowercase();
+                                        if crate::models::is_valid_imdb_name_id(&member.imdb_id) {
+                                            android_bridge::open_external_url(
+                                                &imdb::imdb_name_url(&member.imdb_id),
+                                            );
+                                        } else if let Some(cached) = self
+                                            .cast_imdb_cache
+                                            .get(&name_key)
+                                            .filter(|id| crate::models::is_valid_imdb_name_id(id))
+                                        {
+                                            android_bridge::open_external_url(
+                                                &imdb::imdb_name_url(cached),
+                                            );
+                                        } else if !self.background_enabled {
+                                            android_bridge::open_external_url(
+                                                &imdb::imdb_name_search_url(&name),
+                                            );
+                                        } else if !name.is_empty() {
+                                            if let Some(det) = &mut self.details {
+                                                det.resolving_cast_key = Some(name_key.clone());
+                                            }
+                                            let c = self.client.clone();
+                                            let tx = self.event_tx.clone();
+                                            let ctx_clone = ctx.clone();
+                                            self.rt.spawn(async move {
+                                                let resolved = imdb::search_person_imdb_id(
+                                                    &c,
+                                                    &name,
+                                                    Duration::from_secs(4),
+                                                )
+                                                .await
+                                                .ok()
+                                                .flatten();
+                                                let url = resolved
+                                                    .as_deref()
+                                                    .map(imdb::imdb_name_url)
+                                                    .unwrap_or_else(|| {
+                                                        imdb::imdb_name_search_url(&name)
+                                                    });
+                                                let _ = tx.send(AppEvent::CastImdbResolved {
+                                                    name_key,
+                                                    imdb_id: resolved,
+                                                    url,
+                                                });
+                                                ctx_clone.request_repaint();
+                                            });
+                                        }
+                                    }
+                                    DetailsAction::CopyTitle(title) => {
+                                        let trimmed = title.trim();
+                                        if !trimmed.is_empty() {
+                                            #[cfg(not(target_os = "android"))]
+                                            ctx.copy_text(trimmed.to_string());
+                                            match android_bridge::copy_to_clipboard(trimmed) {
+                                                Ok(()) => {
+                                                    if let Some(det) = &mut self.details {
+                                                        let deadline = Instant::now()
+                                                            + Duration::from_secs(2);
+                                                        det.copied_title_until = Some(deadline);
+                                                    }
+                                                    ctx.request_repaint_after(Duration::from_secs(
+                                                        2,
+                                                    ));
+                                                    self.show_toast(
+                                                        format!("Copied \"{}\"", trimmed),
+                                                        false,
+                                                    );
+                                                }
+                                                Err(err) => {
+                                                    self.show_toast(
+                                                        format!("Copy failed: {err}"),
+                                                        true,
+                                                    );
+                                                }
+                                            }
+                                        }
                                     }
                                     DetailsAction::SaveEntry(mut entry) => {
                                         if let Err(err) = self.db.upsert_library_entry(&mut entry) {
@@ -1965,7 +2422,7 @@ impl eframe::App for CineVaultApp {
                                             &entry.release_year,
                                             Some(ctx.clone()),
                                         );
-                                        self.details = None;
+                                        self.clear_details_and_transition(&ctx);
                                     }
                                 }
                             }
@@ -2034,8 +2491,12 @@ impl eframe::App for CineVaultApp {
                                                 Some(ctx.clone()),
                                             );
                                         }
-                                        TrendingListAction::OpenDetails(item) => {
-                                            self.open_details_for(item, Some(ctx.clone()));
+                                        TrendingListAction::OpenDetails(item, origin) => {
+                                            self.open_details_from_origin(
+                                                item,
+                                                origin,
+                                                Some(ctx.clone()),
+                                            );
                                         }
                                         TrendingListAction::OpenStatusSheet(item) => {
                                             self.status_sheet_item = Some(item);
@@ -2143,8 +2604,12 @@ impl eframe::App for CineVaultApp {
                                                 Some(ctx.clone()),
                                             );
                                         }
-                                        DiscoverAction::OpenDetails(item) => {
-                                            self.open_details_for(item, Some(ctx.clone()));
+                                        DiscoverAction::OpenDetails(item, origin) => {
+                                            self.open_details_from_origin(
+                                                item,
+                                                origin,
+                                                Some(ctx.clone()),
+                                            );
                                         }
                                         DiscoverAction::OpenStatusSheet(item) => {
                                             self.status_sheet_item = Some(item);
@@ -2191,8 +2656,12 @@ impl eframe::App for CineVaultApp {
                                     &tx,
                                 ) {
                                     match act {
-                                        LibraryAction::OpenDetails(item) => {
-                                            self.open_details_for(item, Some(ctx.clone()));
+                                        LibraryAction::OpenDetails(item, origin) => {
+                                            self.open_details_from_origin(
+                                                item,
+                                                origin,
+                                                Some(ctx.clone()),
+                                            );
                                         }
                                         LibraryAction::GoToDiscover => {
                                             self.active_tab = ActiveTab::Discover;
@@ -2294,8 +2763,168 @@ impl eframe::App for CineVaultApp {
                     });
             });
 
+        // Animated two-way container-transform overlay layers (Opening / Closing)
+        if let Some((frame, poster_url, zoom_epoch)) = active_transition_frame
+            && self.details.is_some()
+        {
+            let rt_handle = self.rt.handle().clone();
+            let client = self.client.clone();
+            let tx = self.event_tx.clone();
+            let mut cancel_open_requested = false;
+
+            // Layer 1: Full-screen dimming obsidian scrim eating taps beneath Details
+            let scrim_resp = egui::Area::new(egui::Id::unique("details_zoom_scrim"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(screen_rect.min)
+                .constrain(false)
+                .show(&ctx, |ui| {
+                    let (rect, resp) =
+                        ui.allocate_exact_size(screen_rect.size(), Sense::click());
+                    ui.painter().rect_filled(
+                        rect,
+                        CornerRadius::ZERO,
+                        Color32::from_rgba_unmultiplied(8, 10, 15, frame.scrim_alpha),
+                    );
+                    resp
+                });
+
+            if scrim_resp.inner.clicked() {
+                let is_opening = self
+                    .details_transition
+                    .as_ref()
+                    .is_some_and(|t| t.phase == DetailsTransitionPhase::Opening);
+                if is_opening
+                    && let Some(pos) = scrim_resp.inner.interact_pointer_pos()
+                {
+                    let local_back = Rect::from_center_size(
+                        Pos2::new(screen_rect.min.x + 14.0 + 18.0, screen_rect.min.y + top_pad + 28.0),
+                        Vec2::splat(48.0),
+                    );
+                    let scaled_back = Rect::from_min_size(
+                        Pos2::new(
+                            frame.cur_rect.min.x + (local_back.min.x - screen_rect.min.x) * frame.scale,
+                            frame.cur_rect.min.y + (local_back.min.y - screen_rect.min.y) * frame.scale,
+                        ),
+                        local_back.size() * frame.scale,
+                    );
+                    if scaled_back.expand(12.0).contains(pos) || !frame.cur_rect.contains(pos) {
+                        cancel_open_requested = true;
+                    }
+                }
+            }
+
+            // Layer 2: Scaled & clipped Details container (uniform scale, zero warping)
+            let local_clip_rect = Rect::from_min_size(
+                screen_rect.min,
+                Vec2::new(screen_rect.width(), frame.local_clip_h),
+            );
+            let local_rounding = CornerRadius::same(
+                (frame.cur_rounding / frame.scale).round().clamp(0.0, 48.0) as u8,
+            );
+            let zoom_area_resp =
+                egui::Area::new(egui::Id::unique(("details_zoom_layer", zoom_epoch)))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(screen_rect.min)
+                    .constrain(false)
+                    .interactable(false)
+                    .show(&ctx, |ui| {
+                        ui.set_min_size(screen_rect.size());
+                        ui.set_max_size(screen_rect.size());
+                        ui.set_clip_rect(local_clip_rect);
+                        ui.painter()
+                            .rect_filled(local_clip_rect, local_rounding, theme::BG_WINDOW);
+
+                        let mut scroll_area = egui::ScrollArea::vertical()
+                            .id_salt(egui::Id::unique(("details_scroll", zoom_epoch)));
+                        if self.details_scroll_to_top {
+                            scroll_area = scroll_area.vertical_scroll_offset(0.0);
+                            self.details_scroll_to_top = false;
+                        }
+                        if let Some(det_state) = &mut self.details {
+                            scroll_area.show(ui, |ui| {
+                                let _ = render_details_view(
+                                    ui,
+                                    det_state,
+                                    &self.status_index,
+                                    &mut self.image_cache,
+                                    &rt_handle,
+                                    &client,
+                                    &tx,
+                                    top_pad,
+                                );
+                            });
+                        }
+                    });
+            ctx.move_to_top(zoom_area_resp.response.layer_id);
+            ctx.set_transform_layer(
+                zoom_area_resp.response.layer_id,
+                egui::emath::TSTransform::new(frame.translation, frame.scale),
+            );
+
+            // Layer 3: Crossfade poster artwork overlay in screen space (first ~45% open / last ~45% close)
+            if frame.poster_alpha > 0 {
+                let overlay_resp =
+                    egui::Area::new(egui::Id::unique("details_zoom_poster_overlay"))
+                        .order(egui::Order::Foreground)
+                        .fixed_pos(frame.cur_rect.min)
+                        .constrain(false)
+                        .interactable(false)
+                        .show(&ctx, |ui| {
+                            let rounding = CornerRadius::same(
+                                frame.cur_rounding.round().clamp(0.0, 48.0) as u8,
+                            );
+                            let r = frame.cur_rect;
+                            let tint = Color32::from_rgba_unmultiplied(
+                                255,
+                                255,
+                                255,
+                                frame.poster_alpha,
+                            );
+                            let tex_opt = if !poster_url.is_empty() {
+                                self.image_cache.get_or_request_sized(
+                                    &poster_url,
+                                    &rt_handle,
+                                    &client,
+                                    &tx,
+                                    &ctx,
+                                )
+                            } else {
+                                None
+                            };
+                            if let Some((tex_id, tex_size)) = tex_opt {
+                                let uv = theme::aspect_fill_uv(tex_size, r.size());
+                                egui::Image::new(egui::load::SizedTexture::new(tex_id, tex_size))
+                                    .uv(uv)
+                                    .corner_radius(rounding)
+                                    .tint(tint)
+                                    .paint_at(ui, r);
+                            } else {
+                                ui.painter().rect_filled(
+                                    r,
+                                    rounding,
+                                    Color32::from_rgba_unmultiplied(
+                                        theme::BG_CARD.r(),
+                                        theme::BG_CARD.g(),
+                                        theme::BG_CARD.b(),
+                                        frame.poster_alpha,
+                                    ),
+                                );
+                            }
+                        });
+                ctx.move_to_top(overlay_resp.response.layer_id);
+            }
+
+            if cancel_open_requested {
+                self.begin_close_details(&ctx);
+            }
+        }
+
+        if should_request_anim_repaint {
+            ctx.request_repaint();
+        }
+
         // Floating toast overlay when Details View is open so the full-bleed backdrop stays flush
-        if details_open
+        if details_settled
             && let Some(toast) = &self.toast
         {
             let (bg, fg) = if toast.is_error {
@@ -3015,6 +3644,107 @@ mod tests {
         app.open_details_for(item2, Some(ctx.clone()));
         assert_eq!(app.details_scroll_epoch, 2);
         assert!(app.details_scroll_to_top);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn details_transition_frame_math_and_fallback_anchor() {
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(412.0, 915.0));
+        let anchor = Rect::from_min_size(Pos2::new(20.0, 300.0), Vec2::new(110.0, 165.0));
+
+        // Start (progress = 0.0)
+        let f0 = compute_details_transition_frame(anchor, screen, 10.0, 0.0);
+        assert_eq!(f0.cur_rect, anchor);
+        assert_eq!(f0.cur_rounding, 10.0);
+        assert_eq!(f0.scrim_alpha, 0);
+        assert_eq!(f0.poster_alpha, 255);
+
+        // End (progress = 1.0)
+        let f1 = compute_details_transition_frame(anchor, screen, 10.0, 1.0);
+        assert_eq!(f1.cur_rect, screen);
+        assert_eq!(f1.scale, 1.0);
+        assert_eq!(f1.translation, Vec2::ZERO);
+        assert_eq!(f1.cur_rounding, 0.0);
+        assert_eq!(f1.poster_alpha, 0);
+
+        // Mid-transition (progress = 0.5)
+        let fm = compute_details_transition_frame(anchor, screen, 10.0, 0.5);
+        assert!(fm.cur_rect.width() > anchor.width() && fm.cur_rect.width() < screen.width());
+        assert!(fm.cur_rect.height() > anchor.height() && fm.cur_rect.height() < screen.height());
+        assert!(fm.scale > 0.0 && fm.scale < 1.0);
+        assert!((fm.local_clip_h * fm.scale - fm.cur_rect.height()).abs() < 0.01);
+
+        // Fallback anchor when given zero-sized / off-screen rect
+        let bad = Rect::from_min_size(Pos2::new(-5000.0, -5000.0), Vec2::ZERO);
+        let ff = compute_details_transition_frame(bad, screen, 10.0, 0.0);
+        assert!(ff.cur_rect.width().is_finite() && ff.cur_rect.width() > 0.0);
+        assert!((ff.cur_rect.center().x - screen.center().x).abs() < 0.01);
+        assert!((ff.cur_rect.center().y - screen.center().y).abs() < 0.01);
+    }
+
+    #[test]
+    fn details_open_close_reversal_and_headless_anim_render() {
+        let dir = std::env::temp_dir().join("cinevault_details_zoom_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = AppPaths::from_base_dir(&dir);
+        paths.ensure_dirs().unwrap();
+        let db = Database::open_in_memory().unwrap();
+
+        let item = MediaItem {
+            tmdb_id: 202,
+            media_type: "movie".into(),
+            title: "Zoom Movie".into(),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        theme::apply_noir_gold_theme(&ctx);
+        let mut app = CineVaultApp::with_parts(paths, db, Some(ctx.clone()), false);
+
+        // Prime screen_rect via one initial frame
+        let raw_input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(412.0, 915.0))),
+            ..Default::default()
+        };
+        let mut init_out = ctx.run_ui(raw_input.clone(), |ui| {
+            eframe::App::ui(&mut app, ui, &mut eframe::Frame::_new_kittest());
+        });
+        init_out.textures_delta.clear();
+
+        // Open with real anchor rect
+        let anchor = Rect::from_min_size(Pos2::new(16.0, 260.0), Vec2::new(112.0, 168.0));
+        app.open_details_from_rect(item, Some(anchor), 10.0, Some(ctx.clone()));
+        assert!(app.details.is_some());
+        assert_eq!(
+            app.details_transition.as_ref().map(|t| t.phase),
+            Some(DetailsTransitionPhase::Opening)
+        );
+
+        // Render one frame mid-opening without panicking
+        if let Some(tr) = app.details_transition.as_mut() {
+            tr.started_at = Instant::now() - Duration::from_millis(120);
+        }
+        let mut open_out = ctx.run_ui(raw_input.clone(), |ui| {
+            eframe::App::ui(&mut app, ui, &mut eframe::Frame::_new_kittest());
+        });
+        open_out.textures_delta.clear();
+
+        // Interrupt mid-flight with Back -> switches smoothly to Closing with 0 < start_progress <= 1
+        app.begin_close_details(&ctx);
+        let tr = app.details_transition.as_ref().unwrap();
+        assert_eq!(tr.phase, DetailsTransitionPhase::Closing);
+        assert!(tr.start_progress > 0.0 && tr.start_progress <= 1.0);
+
+        // Finish closing -> clears details and details_transition
+        if let Some(tr_mut) = app.details_transition.as_mut() {
+            tr_mut.started_at = Instant::now() - Duration::from_millis(400);
+        }
+        let mut close_out = ctx.run_ui(raw_input, |ui| {
+            eframe::App::ui(&mut app, ui, &mut eframe::Frame::_new_kittest());
+        });
+        close_out.textures_delta.clear();
+        assert!(app.details.is_none());
+        assert!(app.details_transition.is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

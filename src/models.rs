@@ -385,6 +385,14 @@ pub fn compute_item_key(tmdb_id: i64, media_type: &str, imdb_id: &str) -> String
     compute_canonical_item_key(tmdb_id, media_type, imdb_id, "", "")
 }
 
+/// Validate that an IMDb person identifier matches `nm` followed by one or more ASCII digits.
+pub fn is_valid_imdb_name_id(id: &str) -> bool {
+    let trimmed = id.trim();
+    trimmed.len() >= 3
+        && trimmed.starts_with("nm")
+        && trimmed[2..].bytes().all(|b| b.is_ascii_digit())
+}
+
 /// Cast member displayed in the Details horizontal strip.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -392,6 +400,8 @@ pub struct CastMember {
     pub name: String,
     pub character: String,
     pub profile_path: String,
+    #[serde(default)]
+    pub imdb_id: String,
 }
 
 /// Streaming / rent / buy provider item.
@@ -842,6 +852,11 @@ pub enum AppEvent {
     },
     DetailsFailed {
         error: String,
+    },
+    CastImdbResolved {
+        name_key: String,
+        imdb_id: Option<String>,
+        url: String,
     },
     ImageDecoded {
         url: String,

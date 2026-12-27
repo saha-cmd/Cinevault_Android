@@ -7,7 +7,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use thiserror::Error;
 
 use crate::models::{
-    DeletedLibraryItem, ExportEnvelope, LibraryEntry, SyncMergeReport, SyncMergeSummary,
+    DeletedLibraryItem, ExportEnvelope, LibraryEntry, MediaItem, SyncMergeReport, SyncMergeSummary,
     WatchStatus, compute_canonical_item_key, compute_item_key, is_real_tmdb_id,
     normalize_media_type, now_timestamp, parse_timestamp,
 };
@@ -39,6 +39,7 @@ pub struct StatusCounts {
 pub struct LibraryStatusIndex {
     pub by_key: HashMap<String, WatchStatus>,
     pub by_imdb: HashMap<String, WatchStatus>,
+    pub by_title: HashMap<(String, String, String), WatchStatus>,
     pub counts: StatusCounts,
 }
 
@@ -53,6 +54,26 @@ impl LibraryStatusIndex {
         if is_real_tmdb_id(tmdb_id) {
             let key = compute_item_key(tmdb_id, media_type, "");
             if let Some(&st) = self.by_key.get(&key) {
+                return Some(st);
+            }
+        }
+        None
+    }
+
+    /// Resolve watch status for a `MediaItem`, falling back to normalized
+    /// `(media_type, title, release_year)` when IDs are synthetic or missing.
+    pub fn status_for_item(&self, item: &MediaItem) -> Option<WatchStatus> {
+        if let Some(st) = self.status_for(item.tmdb_id, &item.media_type, &item.imdb_id) {
+            return Some(st);
+        }
+        let norm_title = item.title.trim().to_ascii_lowercase();
+        if !norm_title.is_empty() {
+            let key = (
+                normalize_media_type(&item.media_type),
+                norm_title,
+                item.release_year.trim().to_string(),
+            );
+            if let Some(&st) = self.by_title.get(&key) {
                 return Some(st);
             }
         }
@@ -297,6 +318,17 @@ impl Database {
                 index
                     .by_imdb
                     .insert(e.imdb_id.trim().to_ascii_lowercase(), e.status);
+            }
+            let norm_title = e.title.trim().to_ascii_lowercase();
+            if !norm_title.is_empty() {
+                index.by_title.insert(
+                    (
+                        normalize_media_type(&e.media_type),
+                        norm_title,
+                        e.release_year.trim().to_string(),
+                    ),
+                    e.status,
+                );
             }
         }
         Ok(index)

@@ -220,6 +220,20 @@ pub fn open_external_url(url: &str) -> bool {
     }
 }
 
+/// Copy plain text to the system clipboard (Android `ClipboardManager` via JNI).
+pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        android_jni::call_copy_to_clipboard(text)
+    }
+
+    #[cfg(not(target_os = "android"))]
+    {
+        log::info!("[desktop fallback] copy_to_clipboard ({} chars)", text.len());
+        Ok(())
+    }
+}
+
 /// Launch a Chrome Custom Tab for Google OAuth 2.0 PKCE authentication.
 pub fn open_custom_tab(url: &str) -> Result<(), String> {
     #[cfg(target_os = "android")]
@@ -587,6 +601,30 @@ mod android_jni {
             let reason = read_last_launch_error()
                 .unwrap_or_else(|| "openCustomTab returned false (no browser or Custom Tab handler found)".to_string());
             log::error!("openCustomTab failed: {reason}");
+            Err(reason)
+        }
+    }
+
+    pub fn call_copy_to_clipboard(text: &str) -> Result<(), String> {
+        let ok = with_activity("copyToClipboard", |env, activity| {
+            let j_text = env.new_string(text)?;
+            let res = env
+                .call_method(
+                    activity,
+                    "copyToClipboard",
+                    "(Ljava/lang/String;)Z",
+                    &[JValue::Object(&j_text)],
+                )?
+                .z()?;
+            Ok(res)
+        })?;
+        if ok {
+            Ok(())
+        } else {
+            let reason = read_last_launch_error()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "Failed to write to clipboard".to_string());
+            log::warn!("copyToClipboard returned false: {reason}");
             Err(reason)
         }
     }

@@ -1,4 +1,4 @@
-use egui::{Color32, CornerRadius, Sense, Stroke, Vec2};
+use egui::{Color32, CornerRadius, Rect, Sense, Stroke, Vec2};
 
 use crate::db::LibraryStatusIndex;
 use crate::image_cache::ImageCache;
@@ -66,7 +66,7 @@ pub enum TrendingListAction {
     SwitchCategory(MediaCategory, MediaGenre),
     Retry,
     LoadNextPage,
-    OpenDetails(MediaItem),
+    OpenDetails(MediaItem, Option<(Rect, f32)>),
     OpenStatusSheet(MediaItem),
     QuickAddWatchLater(MediaItem),
 }
@@ -471,7 +471,10 @@ fn render_trending_list_card(
                     );
                 }
                 if poster_resp.clicked() {
-                    action = Some(TrendingListAction::OpenDetails(item.clone()));
+                    action = Some(TrendingListAction::OpenDetails(
+                        item.clone(),
+                        Some((poster_rect, 10.0)),
+                    ));
                 }
 
                 ui.add_space(6.0);
@@ -493,7 +496,10 @@ fn render_trending_list_card(
                         .sense(Sense::click()),
                     );
                     if title_resp.clicked() {
-                        action = Some(TrendingListAction::OpenDetails(item.clone()));
+                        action = Some(TrendingListAction::OpenDetails(
+                            item.clone(),
+                            Some((poster_rect, 10.0)),
+                        ));
                     }
 
                     // Metadata line: e.g. "2024 • Sci-Fi, Adventure • 2h 46m"

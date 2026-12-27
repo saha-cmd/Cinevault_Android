@@ -27,6 +27,8 @@ pub struct DetailsState {
     pub similar_items: Vec<MediaItem>,
     pub similar_loading: bool,
     pub synopsis_expanded: bool,
+    pub resolving_cast_key: Option<String>,
+    pub copied_title_until: Option<std::time::Instant>,
 }
 
 impl DetailsState {
@@ -55,6 +57,8 @@ impl DetailsState {
             similar_items: Vec::new(),
             similar_loading: true,
             synopsis_expanded: false,
+            resolving_cast_key: None,
+            copied_title_until: None,
         }
     }
 
@@ -116,7 +120,9 @@ impl DetailsState {
 #[derive(Debug, Clone)]
 pub enum DetailsAction {
     Back,
-    OpenDetails(MediaItem),
+    OpenDetails(MediaItem, Option<(Rect, f32)>),
+    OpenCastImdb(crate::models::CastMember),
+    CopyTitle(String),
     SaveEntry(LibraryEntry),
     RemoveEntry(LibraryEntry),
 }
@@ -567,7 +573,19 @@ pub fn render_details_view(
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 10.0;
                             for member in &state.item.cast {
-                                render_cast_card(ui, member, image_cache, rt, client, tx);
+                                let is_resolving = state.resolving_cast_key.as_deref()
+                                    == Some(member.name.trim().to_ascii_lowercase().as_str());
+                                if render_cast_card(
+                                    ui,
+                                    member,
+                                    is_resolving,
+                                    image_cache,
+                                    rt,
+                                    client,
+                                    tx,
+                                ) {
+                                    action = Some(DetailsAction::OpenCastImdb(member.clone()));
+                                }
                             }
                         });
                     });
@@ -578,12 +596,74 @@ pub fn render_details_view(
             let (streaming_providers, reference_providers) =
                 partition_providers(&state.providers);
 
-            ui.label(
-                egui::RichText::new("Where to Watch")
-                    .color(theme::TEXT_PRIMARY)
-                    .strong()
-                    .size(15.5),
-            );
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("Where to Watch")
+                        .color(theme::TEXT_PRIMARY)
+                        .strong()
+                        .size(15.5),
+                );
+                if !state.item.title.trim().is_empty() {
+                    let now = std::time::Instant::now();
+                    let is_copied = match state.copied_title_until {
+                        Some(until) if now < until => {
+                            ui.ctx()
+                                .request_repaint_after(until.saturating_duration_since(now));
+                            true
+                        }
+                        Some(_) => {
+                            state.copied_title_until = None;
+                            false
+                        }
+                        None => false,
+                    };
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let fg = if is_copied {
+                            theme::TEXT_SUCCESS
+                        } else {
+                            theme::TEXT_HERO_EYEBROW
+                        };
+                        let btn_size = Vec2::splat(28.0);
+                        let (btn_rect, btn_resp) =
+                            ui.allocate_exact_size(btn_size, Sense::click());
+                        let (bg, border) = if is_copied {
+                            (
+                                Color32::from_rgba_unmultiplied(34, 197, 94, 26),
+                                Color32::from_rgba_unmultiplied(34, 197, 94, 120),
+                            )
+                        } else if btn_resp.hovered() || btn_resp.is_pointer_button_down_on() {
+                            (theme::BG_CARD_HOVER, theme::BORDER_SUBTLE)
+                        } else {
+                            (theme::BG_CARD, theme::BORDER_SUBTLE)
+                        };
+                        ui.painter()
+                            .rect_filled(btn_rect, CornerRadius::same(255), bg);
+                        ui.painter().rect_stroke(
+                            btn_rect,
+                            CornerRadius::same(255),
+                            Stroke::new(1.0, border),
+                            egui::StrokeKind::Inside,
+                        );
+                        let icon_rect =
+                            Rect::from_center_size(btn_rect.center(), Vec2::splat(14.0));
+                        if is_copied {
+                            theme::paint_check_icon(ui.painter(), icon_rect, fg);
+                        } else {
+                            theme::paint_copy_icon(ui.painter(), icon_rect, fg);
+                        }
+                        let tooltip = if is_copied {
+                            "Copied"
+                        } else {
+                            "Copy title to clipboard"
+                        };
+                        if btn_resp.on_hover_text(tooltip).clicked() {
+                            action = Some(DetailsAction::CopyTitle(
+                                state.item.title.trim().to_string(),
+                            ));
+                        }
+                    });
+                }
+            });
             ui.add_space(8.0);
             if streaming_providers.is_empty() {
                 ui.label(
@@ -669,7 +749,7 @@ pub fn render_details_view(
                                             &similar.media_type,
                                             &similar.imdb_id,
                                         );
-                                        if let Some(clicked_item) =
+                                        if let Some((clicked_item, poster_rect)) =
                                             poster_card::render_shelf_poster_card(
                                                 ui,
                                                 similar,
@@ -682,7 +762,10 @@ pub fn render_details_view(
                                                 tx,
                                             )
                                         {
-                                            action = Some(DetailsAction::OpenDetails(clicked_item));
+                                            action = Some(DetailsAction::OpenDetails(
+                                                clicked_item,
+                                                Some((poster_rect, 10.0)),
+                                            ));
                                         }
                                     }
                                 });
@@ -1141,20 +1224,32 @@ fn paint_watch_trailer_pill(ui: &mut egui::Ui) -> egui::Response {
 fn render_cast_card(
     ui: &mut egui::Ui,
     member: &crate::models::CastMember,
+    is_resolving: bool,
     image_cache: &mut ImageCache,
     rt: &tokio::runtime::Handle,
     client: &reqwest::Client,
     tx: &tokio::sync::mpsc::UnboundedSender<AppEvent>,
-) {
+) -> bool {
     let card_w = 148.0;
     let card_h = 54.0;
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::click());
+    let hovered = resp.hovered() || resp.is_pointer_button_down_on();
+    let fill = if hovered {
+        theme::BG_CARD_HOVER
+    } else {
+        theme::BG_CARD
+    };
+    let border = if hovered {
+        theme::GOLD_BORDER_SUBTLE
+    } else {
+        theme::BORDER_SUBTLE
+    };
     ui.painter()
-        .rect_filled(rect, CornerRadius::same(10), theme::BG_CARD);
+        .rect_filled(rect, CornerRadius::same(10), fill);
     ui.painter().rect_stroke(
         rect,
         CornerRadius::same(10),
-        Stroke::new(1.0, theme::BORDER_SUBTLE),
+        Stroke::new(1.0, border),
         egui::StrokeKind::Inside,
     );
 
@@ -1183,8 +1278,9 @@ fn render_cast_card(
         );
     }
 
+    let spinner_reserve = if is_resolving { 18.0 } else { 0.0 };
     let text_left = portrait_rect.max.x + 8.0;
-    let text_w = (rect.max.x - 8.0 - text_left).max(40.0);
+    let text_w = (rect.max.x - 8.0 - spinner_reserve - text_left).max(32.0);
     let mut name_job = egui::text::LayoutJob::simple(
         member.name.clone(),
         egui::FontId::proportional(12.0),
@@ -1220,6 +1316,18 @@ fn render_cast_card(
             theme::TEXT_MUTED,
         );
     }
+
+    if is_resolving {
+        let spin_rect = Rect::from_center_size(
+            Pos2::new(rect.max.x - 14.0, rect.center().y),
+            Vec2::splat(12.0),
+        );
+        let mut spin_ui = ui.new_child(egui::UiBuilder::new().max_rect(spin_rect));
+        spin_ui.add(egui::Spinner::new().size(12.0));
+    }
+
+    let resp = resp.on_hover_text("Open IMDb profile");
+    resp.clicked() && !is_resolving && !member.name.trim().is_empty()
 }
 
 fn streaming_monogram_colors(name: &str) -> (Color32, Color32) {
@@ -1512,5 +1620,87 @@ mod tests {
         assert_eq!(streaming[1].provider_name, "Vidbox");
         assert_eq!(refs[0].provider_name, "IMDb");
         assert_eq!(refs[1].provider_name, "Rotten Tomatoes");
+    }
+
+    #[test]
+    fn details_state_initializes_copied_title_until_none_and_renders_pill() {
+        let dir = std::env::temp_dir().join("cinevault_copy_title_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let client = reqwest::Client::new();
+        let mut image_cache = ImageCache::new(dir.clone());
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let status_index = LibraryStatusIndex::default();
+        let ctx = egui::Context::default();
+        theme::apply_noir_gold_theme(&ctx);
+
+        let samples = vec![
+            MediaItem {
+                tmdb_id: 157336,
+                media_type: "movie".into(),
+                title: "Interstellar".into(),
+                ..Default::default()
+            },
+            MediaItem {
+                tmdb_id: 66732,
+                media_type: "tv".into(),
+                title: "Stranger Things".into(),
+                ..Default::default()
+            },
+            MediaItem {
+                tmdb_id: 0,
+                media_type: "tv".into(),
+                is_anime: true,
+                title: "Death Note".into(),
+                ..Default::default()
+            },
+        ];
+
+        let raw_input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(412.0, 915.0))),
+            ..Default::default()
+        };
+
+        for item in samples {
+            let mut state = DetailsState::open(item, None, WatchProvidersResult::default());
+            assert!(state.copied_title_until.is_none());
+
+            // Idle ("Copy Title")
+            let mut out = ctx.run_ui(raw_input.clone(), |ui| {
+                let _ = render_details_view(
+                    ui,
+                    &mut state,
+                    &status_index,
+                    &mut image_cache,
+                    rt.handle(),
+                    &client,
+                    &tx,
+                    0.0,
+                );
+            });
+            out.textures_delta.clear();
+
+            // Active ("Copied")
+            state.copied_title_until =
+                Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
+            let mut out2 = ctx.run_ui(raw_input.clone(), |ui| {
+                let _ = render_details_view(
+                    ui,
+                    &mut state,
+                    &status_index,
+                    &mut image_cache,
+                    rt.handle(),
+                    &client,
+                    &tx,
+                    0.0,
+                );
+            });
+            out2.textures_delta.clear();
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

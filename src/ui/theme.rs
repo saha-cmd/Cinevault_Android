@@ -644,6 +644,35 @@ pub fn paint_check_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
     painter.line_segment([p2, p3], Stroke::new(1.7, color));
 }
 
+/// Paint a crisp overlapping-sheets copy icon.
+pub fn paint_copy_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let s = rect.width().min(rect.height());
+    let c = rect.center();
+    let stroke = Stroke::new(1.35, color);
+    let front_w = s * 0.52;
+    let front_h = s * 0.62;
+    let front = Rect::from_min_size(
+        Pos2::new(c.x - front_w * 0.32, c.y - front_h * 0.32),
+        Vec2::new(front_w, front_h),
+    );
+    painter.rect_stroke(
+        front,
+        CornerRadius::same(2),
+        stroke,
+        egui::StrokeKind::Inside,
+    );
+    // Back sheet: top and left edges offset up-left for clean non-muddy overlap
+    let dx = s * 0.18;
+    let dy = s * 0.18;
+    let back_tl = Pos2::new(front.min.x - dx, front.min.y - dy);
+    let back_tr = Pos2::new(front.max.x - dx, back_tl.y);
+    let back_bl = Pos2::new(back_tl.x, front.max.y - dy);
+    painter.line_segment([back_tl, back_tr], stroke);
+    painter.line_segment([back_tl, back_bl], stroke);
+    painter.line_segment([back_tr, Pos2::new(back_tr.x, front.min.y)], stroke);
+    painter.line_segment([back_bl, Pos2::new(front.min.x, back_bl.y)], stroke);
+}
+
 /// Paint a 3-row filter/sliders icon (3 horizontal bars with small offset slider knobs).
 pub fn paint_filter_sliders_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
     let s = rect.width().min(rect.height());

@@ -64,7 +64,7 @@ impl Default for LibraryState {
 
 #[derive(Debug, Clone)]
 pub enum LibraryAction {
-    OpenDetails(MediaItem),
+    OpenDetails(MediaItem, Option<(Rect, f32)>),
     GoToDiscover,
 }
 
@@ -343,7 +343,7 @@ pub fn render_library_view(
                         entry.current_season,
                         entry.current_episode,
                     );
-                    if let Some(clicked_item) = poster_card::render_shelf_poster_card(
+                    if let Some((clicked_item, poster_rect)) = poster_card::render_shelf_poster_card(
                         ui,
                         &media_item,
                         card_w,
@@ -354,7 +354,10 @@ pub fn render_library_view(
                         client,
                         tx,
                     ) {
-                        action = Some(LibraryAction::OpenDetails(clicked_item));
+                        action = Some(LibraryAction::OpenDetails(
+                            clicked_item,
+                            Some((poster_rect, 10.0)),
+                        ));
                         state.sort_menu_open = false;
                     }
                 }

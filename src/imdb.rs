@@ -6,7 +6,7 @@ use serde::Deserialize;
 use thiserror::Error;
 
 use crate::db::{Database, DbError};
-use crate::models::MediaItem;
+use crate::models::{MediaItem, is_valid_imdb_name_id};
 
 const RATINGS_DATASET_URL: &str = "https://datasets.imdbws.com/title.ratings.tsv.gz";
 const SEVEN_DAYS_SECS: i64 = 7 * 24 * 60 * 60;
@@ -46,7 +46,93 @@ struct SuggestionEntry {
     #[serde(default)]
     s: String,
     #[serde(default)]
+    rank: Option<u64>,
+    #[serde(default)]
     i: Option<SuggestionImage>,
+}
+
+/// Build canonical IMDb person profile URL for a valid `nm*` identifier.
+pub fn imdb_name_url(nm_id: &str) -> String {
+    format!("https://www.imdb.com/name/{}/", nm_id.trim())
+}
+
+/// Build fallback IMDb person search URL when no exact `nm*` identifier is resolved.
+pub fn imdb_name_search_url(name: &str) -> String {
+    format!(
+        "https://www.imdb.com/find/?q={}&s=nm",
+        crate::google_drive::url_encode_component(name.trim())
+    )
+}
+
+fn normalize_person_name(raw: &str) -> String {
+    raw.to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|tok| !tok.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn pick_best_person_imdb_id(query_name: &str, entries: &[SuggestionEntry]) -> Option<String> {
+    let q_norm = normalize_person_name(query_name);
+    if q_norm.is_empty() {
+        return None;
+    }
+    let q_words: Vec<&str> = q_norm.split(' ').collect();
+
+    let mut exact_best: Option<(u64, &str)> = None;
+    let mut prefix_best: Option<(u64, &str)> = None;
+
+    for entry in entries {
+        if !is_valid_imdb_name_id(&entry.id) {
+            continue;
+        }
+        let e_norm = normalize_person_name(&entry.l);
+        if e_norm.is_empty() {
+            continue;
+        }
+        let rank = entry.rank.unwrap_or(u64::MAX);
+        if e_norm == q_norm {
+            if exact_best.is_none_or(|(best_r, _)| rank < best_r) {
+                exact_best = Some((rank, entry.id.trim()));
+            }
+            continue;
+        }
+        let e_words: Vec<&str> = e_norm.split(' ').collect();
+        let all_word_prefix = q_words
+            .iter()
+            .all(|qw| e_words.iter().any(|ew| ew.starts_with(qw)));
+        if e_norm.starts_with(&q_norm) || all_word_prefix {
+            if prefix_best.is_none_or(|(best_r, _)| rank < best_r) {
+                prefix_best = Some((rank, entry.id.trim()));
+            }
+        }
+    }
+
+    exact_best
+        .or(prefix_best)
+        .map(|(_, id)| id.to_string())
+}
+
+/// Fast keyless lookup for an actor/actress IMDb `nm*` identifier via the public suggestion endpoint.
+pub async fn search_person_imdb_id(
+    client: &Client,
+    name: &str,
+    timeout: std::time::Duration,
+) -> Result<Option<String>, ImdbError> {
+    let Some(url) = build_suggestion_url(name) else {
+        return Ok(None);
+    };
+    log::info!("[IMDbPerson] GET {url}");
+    let resp = client.get(&url).timeout(timeout).send().await?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(ImdbError::HttpStatus(status.as_u16(), url));
+    }
+    let parsed: SuggestionResponse = resp
+        .json()
+        .await
+        .map_err(|err| ImdbError::Json(url, err.to_string()))?;
+    Ok(pick_best_person_imdb_id(name, &parsed.d))
 }
 
 #[derive(Debug, Deserialize)]
@@ -317,6 +403,83 @@ mod tests {
             Some("https://v3.sg.media-imdb.com/suggestion/t/the_dark_knight.json")
         );
         assert_eq!(build_suggestion_url("   "), None);
+    }
+
+    #[test]
+    fn imdb_person_id_validation_urls_and_best_match() {
+        assert!(is_valid_imdb_name_id("nm1165110"));
+        assert!(!is_valid_imdb_name_id(""));
+        assert!(!is_valid_imdb_name_id("tt0816692"));
+        assert!(!is_valid_imdb_name_id("nm"));
+        assert!(!is_valid_imdb_name_id("nm12abc"));
+        assert!(!is_valid_imdb_name_id("nm123/bio"));
+
+        assert_eq!(
+            imdb_name_url("nm1165110"),
+            "https://www.imdb.com/name/nm1165110/"
+        );
+        assert_eq!(
+            imdb_name_search_url("Chris Hemsworth"),
+            "https://www.imdb.com/find/?q=Chris%20Hemsworth&s=nm"
+        );
+
+        let entries = vec![
+            SuggestionEntry {
+                id: "tt0800369".into(),
+                l: "Chris Hemsworth".into(),
+                q: String::new(),
+                qid: String::new(),
+                y: None,
+                s: String::new(),
+                rank: Some(1),
+                i: None,
+            },
+            SuggestionEntry {
+                id: "nm9999999".into(),
+                l: "Chris Hemsworth".into(),
+                q: String::new(),
+                qid: String::new(),
+                y: None,
+                s: String::new(),
+                rank: Some(500),
+                i: None,
+            },
+            SuggestionEntry {
+                id: "nm1165110".into(),
+                l: "chris hemsworth".into(),
+                q: String::new(),
+                qid: String::new(),
+                y: None,
+                s: String::new(),
+                rank: Some(25),
+                i: None,
+            },
+            SuggestionEntry {
+                id: "nm0000123".into(),
+                l: "Unrelated Person".into(),
+                q: String::new(),
+                qid: String::new(),
+                y: None,
+                s: String::new(),
+                rank: Some(2),
+                i: None,
+            },
+        ];
+        assert_eq!(
+            pick_best_person_imdb_id("Chris Hemsworth", &entries),
+            Some("nm1165110".to_string())
+        );
+        assert_eq!(
+            pick_best_person_imdb_id("Totally Different", &entries),
+            None
+        );
+
+        // Legacy JSON without imdb_id deserializes cleanly
+        let legacy: crate::models::CastMember = serde_json::from_str(
+            r#"{"name":"Anne Hathaway","character":"Brand","profile_path":""}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.imdb_id, "");
     }
 
     #[test]
