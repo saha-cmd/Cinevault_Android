@@ -106,7 +106,7 @@ pub enum DetailsAction {
     Back,
     OpenDetails(MediaItem),
     SaveEntry(LibraryEntry),
-    RemoveEntry { tmdb_id: i64, media_type: String },
+    RemoveEntry(LibraryEntry),
 }
 
 pub fn render_details_view(
@@ -452,10 +452,17 @@ pub fn render_details_view(
                         ui.horizontal_top(|ui| {
                             ui.spacing_mut().item_spacing.x = gap;
                             for similar in filtered_similar {
+                                let lib_status = status_index.status_for(
+                                    similar.tmdb_id,
+                                    &similar.media_type,
+                                    &similar.imdb_id,
+                                );
                                 if let Some(clicked_item) = poster_card::render_shelf_poster_card(
                                     ui,
                                     similar,
                                     card_w,
+                                    lib_status,
+                                    None,
                                     image_cache,
                                     rt,
                                     client,
@@ -651,10 +658,7 @@ pub fn render_details_view(
                     .corner_radius(CornerRadius::same(255))
                     .min_size(Vec2::new(96.0, 40.0));
                     if ui.add(rem_btn).clicked() {
-                        action = Some(DetailsAction::RemoveEntry {
-                            tmdb_id: state.draft.tmdb_id,
-                            media_type: state.draft.media_type.clone(),
-                        });
+                        action = Some(DetailsAction::RemoveEntry(state.draft.clone()));
                     }
                 }
             });

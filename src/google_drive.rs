@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-use crate::db::{Database, DbError};
+use crate::db::{Database, DbError, check_shrink_guard};
 use crate::models::{SyncMergeSummary, now_timestamp};
 
 pub const DEFAULT_ANDROID_CLIENT_ID: &str =
@@ -43,6 +43,8 @@ pub enum DriveError {
     OAuth(String),
     #[error("Drive API error ({status}): {body}")]
     Api { status: u16, body: String },
+    #[error("{0}")]
+    ShrinkBlocked(String),
     #[error("Not signed in to Google Drive")]
     NotSignedIn,
 }
@@ -69,6 +71,8 @@ pub struct GoogleDriveTokens {
     pub account_email: String,
     pub last_synced_at: String,
     pub client_id: String,
+    pub last_remote_count: Option<usize>,
+    pub last_sync_error: Option<String>,
 }
 
 impl GoogleDriveTokens {
@@ -363,7 +367,17 @@ struct DriveFileMetadata {
     #[serde(default)]
     size: Option<String>,
     #[serde(default)]
+    version: Option<String>,
+    #[serde(default)]
+    head_revision_id: Option<String>,
+    #[serde(default)]
     parents: Option<Vec<String>>,
+}
+
+fn remote_file_changed(before: &DriveFileMetadata, after: &DriveFileMetadata) -> bool {
+    (before.version.is_some() && before.version != after.version)
+        || (before.head_revision_id.is_some() && before.head_revision_id != after.head_revision_id)
+        || (before.modified_time.is_some() && before.modified_time != after.modified_time)
 }
 
 fn parse_drive_size(size: Option<&str>) -> u64 {
@@ -468,6 +482,8 @@ pub async fn exchange_code_for_tokens(
         account_email: email,
         last_synced_at: String::new(),
         client_id: session.client_id.clone(),
+        last_remote_count: None,
+        last_sync_error: None,
     };
     tokens.save(tokens_path)?;
     Ok(tokens)
@@ -550,12 +566,21 @@ async fn fetch_drive_user_email(client: &Client, access_token: &str) -> Option<S
     about.user.and_then(|u| u.email_address)
 }
 
+/// Persist the latest sync error on `google_drive_tokens.json` so errors survive restarts.
+pub fn record_sync_error(tokens_path: &Path, err_msg: &str) {
+    if let Some(mut tokens) = GoogleDriveTokens::load(tokens_path) {
+        tokens.last_sync_error = Some(err_msg.to_string());
+        let _ = tokens.save(tokens_path);
+    }
+}
+
 /// Perform full bidirectional Drive sync:
 /// 1. Ensure valid OAuth token
 /// 2. Find all matching `CineVault` folders (ordered by `modifiedTime desc`), or create one
 /// 3. Find the most recently modified non-empty `cinevault_library.json` across matching folders
 /// 4. If absent: initial multipart upload of local `export_v2_json_string()`
-/// 5. If present: download -> `db.merge_remote_sync()` -> re-export -> multipart PATCH update
+/// 5. If present: download -> `merge_remote_sync_detailed()` -> shrink guard -> optimistic concurrency
+///    re-check (re-download & merge once if modified remotely) -> multipart PATCH update
 pub async fn sync_library_with_drive(
     client: &Client,
     db: &Database,
@@ -565,7 +590,7 @@ pub async fn sync_library_with_drive(
     let folder_ids = find_or_create_cinevault_folders(client, &tokens.access_token).await?;
     let best_file = find_file_across_folders(client, &tokens.access_token, &folder_ids).await?;
 
-    let (active_folder_id, summary) = if let Some(file_meta) = best_file {
+    let (summary, last_remote_count) = if let Some(file_meta) = best_file {
         let folder_id = file_meta
             .parents
             .as_ref()
@@ -573,25 +598,65 @@ pub async fn sync_library_with_drive(
             .unwrap_or_else(|| folder_ids[0].clone());
         let file_id = file_meta.id.clone();
         let remote_json = download_file_content(client, &tokens.access_token, &file_id).await?;
-        let (remote_count, remote_deleted_count) = inspect_remote_counts(&remote_json);
-        let summary = db.merge_remote_sync(&remote_json)?;
-        let local_after = db.list_library()?.len();
+        let mut report = db.merge_remote_sync_detailed(&remote_json)?;
+        let mut active_meta = file_meta.clone();
+
+        if let Err(reason) = check_shrink_guard(
+            report.remote_count,
+            report.after_count,
+            report.valid_tombstone_deletes,
+        ) {
+            log::error!("[DriveSync] {reason}");
+            record_sync_error(tokens_path, &reason);
+            return Err(DriveError::ShrinkBlocked(reason));
+        }
+
+        // Optimistic concurrency check: if another device modified the file during merge,
+        // re-download and merge once more before uploading so neither device overwrites the other.
+        if let Ok(latest_meta) = fetch_file_metadata(client, &tokens.access_token, &file_id).await
+            && remote_file_changed(&active_meta, &latest_meta)
+        {
+            log::warn!(
+                "[DriveSync] Remote file {} changed during merge; re-downloading and merging once more",
+                file_id
+            );
+            let refreshed_json =
+                download_file_content(client, &tokens.access_token, &file_id).await?;
+            let second_report = db.merge_remote_sync_detailed(&refreshed_json)?;
+            if let Err(reason) = check_shrink_guard(
+                second_report.remote_count,
+                second_report.after_count,
+                second_report.valid_tombstone_deletes,
+            ) {
+                log::error!("[DriveSync] {reason}");
+                record_sync_error(tokens_path, &reason);
+                return Err(DriveError::ShrinkBlocked(reason));
+            }
+            report.summary.inserted += second_report.summary.inserted;
+            report.summary.updated += second_report.summary.updated;
+            report.summary.deleted += second_report.summary.deleted;
+            report.after_count = second_report.after_count;
+            report.remote_count = second_report.remote_count;
+            active_meta = latest_meta;
+        }
+        let _ = active_meta;
+
         log::info!(
-            "[DriveSync] Synced folder_id={} file_id={} remote_bytes={} remote_count={} remote_deleted={} merged=(+{} / ~{} / -{} / ={}) local_count_after={}",
+            "[DriveSync] Synced folder_id={} file_id={} remote_bytes={} remote_count={} before_count={} after_count={} merged=(+{} / ~{} / -{} / ={})",
             folder_id,
             file_id,
             remote_json.len(),
-            remote_count,
-            remote_deleted_count,
-            summary.inserted,
-            summary.updated,
-            summary.deleted,
-            summary.unchanged,
-            local_after
+            report.remote_count,
+            report.before_count,
+            report.after_count,
+            report.summary.inserted,
+            report.summary.updated,
+            report.summary.deleted,
+            report.summary.unchanged
         );
         let merged_json = db.export_v2_json_string()?;
         patch_sync_file(client, &tokens.access_token, &file_id, &merged_json).await?;
-        (folder_id, summary)
+        (report.summary, report.after_count)
     } else {
         let folder_id = folder_ids[0].clone();
         let local_json = db.export_v2_json_string()?;
@@ -605,46 +670,23 @@ pub async fn sync_library_with_drive(
             total
         );
         (
-            folder_id,
             SyncMergeSummary {
                 inserted: 0,
                 updated: 0,
                 deleted: 0,
                 unchanged: total,
             },
+            total,
         )
     };
-    let _ = active_folder_id;
 
     let synced_at = now_timestamp();
     tokens.last_synced_at = synced_at.clone();
+    tokens.last_remote_count = Some(last_remote_count);
+    tokens.last_sync_error = None;
     tokens.save(tokens_path)?;
 
     Ok((summary, synced_at))
-}
-
-fn inspect_remote_counts(raw_json: &str) -> (usize, usize) {
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_json) else {
-        return (0, 0);
-    };
-    match val {
-        serde_json::Value::Array(arr) => (arr.len(), 0),
-        serde_json::Value::Object(map) => {
-            let items = map
-                .get("items")
-                .or_else(|| map.get("library"))
-                .and_then(|v| v.as_array())
-                .map(|a| a.len())
-                .unwrap_or(0);
-            let deleted = map
-                .get("deleted_items")
-                .and_then(|v| v.as_array())
-                .map(|a| a.len())
-                .unwrap_or(0);
-            (items, deleted)
-        }
-        _ => (0, 0),
-    }
 }
 
 async fn find_or_create_cinevault_folders(
@@ -659,7 +701,7 @@ async fn find_or_create_cinevault_folders(
         .query(&[
             ("q", q.as_str()),
             ("orderBy", "modifiedTime desc"),
-            ("fields", "files(id,name,modifiedTime,size,parents)"),
+            ("fields", "files(id,name,modifiedTime,size,version,headRevisionId,parents)"),
             ("spaces", "drive"),
         ])
         .bearer_auth(access_token)
@@ -727,7 +769,7 @@ async fn find_files_in_folder(
         .query(&[
             ("q", q.as_str()),
             ("orderBy", "modifiedTime desc"),
-            ("fields", "files(id,name,modifiedTime,size,parents)"),
+            ("fields", "files(id,name,modifiedTime,size,version,headRevisionId,parents)"),
             ("spaces", "drive"),
         ])
         .bearer_auth(access_token)
@@ -760,6 +802,29 @@ async fn find_file_across_folders(
         candidates.extend(files);
     }
     Ok(select_best_drive_file(&candidates).cloned())
+}
+
+async fn fetch_file_metadata(
+    client: &Client,
+    access_token: &str,
+    file_id: &str,
+) -> Result<DriveFileMetadata, DriveError> {
+    let url = format!("https://www.googleapis.com/drive/v3/files/{file_id}");
+    let resp = client
+        .get(&url)
+        .query(&[(
+            "fields",
+            "id,name,modifiedTime,size,version,headRevisionId,parents",
+        )])
+        .bearer_auth(access_token)
+        .send()
+        .await?;
+    let status = resp.status().as_u16();
+    if !resp.status().is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        return Err(DriveError::Api { status, body });
+    }
+    Ok(resp.json().await?)
 }
 
 async fn download_file_content(
@@ -931,6 +996,8 @@ mod tests {
                 name: Some(DRIVE_SYNC_FILENAME.into()),
                 modified_time: Some("2026-12-26T12:00:00Z".into()),
                 size: Some("0".into()),
+                version: None,
+                head_revision_id: None,
                 parents: Some(vec!["folder-a".into()]),
             },
             DriveFileMetadata {
@@ -938,6 +1005,8 @@ mod tests {
                 name: Some(DRIVE_SYNC_FILENAME.into()),
                 modified_time: Some("2026-12-20T10:00:00Z".into()),
                 size: Some("2048".into()),
+                version: None,
+                head_revision_id: None,
                 parents: Some(vec!["folder-b".into()]),
             },
             DriveFileMetadata {
@@ -945,6 +1014,8 @@ mod tests {
                 name: Some(DRIVE_SYNC_FILENAME.into()),
                 modified_time: Some("2026-12-25T15:30:00Z".into()),
                 size: Some("42000".into()),
+                version: None,
+                head_revision_id: None,
                 parents: Some(vec!["folder-a".into()]),
             },
         ];

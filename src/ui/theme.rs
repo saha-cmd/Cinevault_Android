@@ -23,8 +23,13 @@ pub const BORDER_HOVER: Color32 = Color32::from_rgb(232, 176, 75); // #E8B04B
 pub const BORDER_CARD: Color32 = Color32::from_rgb(35, 38, 49); // #232631
 pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(35, 38, 49); // #232631
 pub const BORDER_CW_CARD: Color32 = Color32::from_rgb(41, 45, 58); // #292D3A
-pub const GOLD_GLOW_SOFT: Color32 = Color32::from_rgba_premultiplied(36, 28, 12, 40);
+pub const GOLD_GLOW_SOFT: Color32 = Color32::from_rgba_premultiplied(35, 26, 11, 38); // rgba(232, 176, 75, 38)
 pub const GOLD_BORDER_SUBTLE: Color32 = Color32::from_rgba_premultiplied(145, 110, 47, 160);
+
+// Layout & Spacing (Noir Gold expansive layout)
+pub const SECTION_SPACING: f32 = 26.0;
+pub const HORIZONTAL_PAD: f32 = 16.0;
+pub const CHIP_HEIGHT: f32 = 36.0;
 
 // Text & Semantic
 pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(248, 250, 252); // #F8FAFC
@@ -150,7 +155,7 @@ pub fn apply_noir_gold_theme(ctx: &egui::Context) {
 
     let mut style = Style::default();
     style.visuals = visuals;
-    style.spacing.item_spacing = egui::vec2(8.0, 8.0);
+    style.spacing.item_spacing = egui::vec2(12.0, 10.0);
     style.spacing.button_padding = egui::vec2(10.0, 5.0);
     style.spacing.interact_size = egui::vec2(28.0, 28.0);
     ctx.set_global_style(style);
@@ -227,28 +232,57 @@ pub fn paint_placeholder_gradient(painter: &egui::Painter, rect: Rect, rounding:
     painter.add(egui::Shape::mesh(mesh));
 }
 
-/// Compute center-cropped UV rect so an image of `tex_size` aspect-fills `target_rect`.
-pub fn aspect_fill_uv(target_rect: Rect, tex_size: Vec2) -> Rect {
-    if tex_size.x <= 0.0 || tex_size.y <= 0.0 || target_rect.width() <= 0.0 || target_rect.height() <= 0.0 {
+/// Compute center-cropped UV rect with a configurable vertical crop bias (`0.0` = top, `0.5` = center).
+pub fn aspect_fill_uv_aligned(target_rect: Rect, tex_size: Vec2, y_bias: f32) -> Rect {
+    if !tex_size.x.is_finite()
+        || !tex_size.y.is_finite()
+        || !target_rect.width().is_finite()
+        || !target_rect.height().is_finite()
+        || tex_size.x <= 0.0
+        || tex_size.y <= 0.0
+        || target_rect.width() <= 0.0
+        || target_rect.height() <= 0.0
+    {
         return Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
     }
-    let target_aspect = target_rect.width() / target_rect.height();
+    let rect_aspect = target_rect.width() / target_rect.height();
     let tex_aspect = tex_size.x / tex_size.y;
-    if (target_aspect - tex_aspect).abs() < 0.01 {
+    if (rect_aspect - tex_aspect).abs() < 0.01 {
         return Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
     }
-    if tex_aspect > target_aspect {
-        let visible_w = target_aspect / tex_aspect;
-        let pad_x = (1.0 - visible_w) * 0.5;
-        Rect::from_min_max(Pos2::new(pad_x, 0.0), Pos2::new(1.0 - pad_x, 1.0))
+    if tex_aspect > rect_aspect {
+        let u_span = rect_aspect / tex_aspect;
+        let u_pad = (1.0 - u_span) * 0.5;
+        Rect::from_min_max(Pos2::new(u_pad, 0.0), Pos2::new(1.0 - u_pad, 1.0))
     } else {
-        let visible_h = tex_aspect / target_aspect;
-        let pad_y = (1.0 - visible_h) * 0.30;
-        Rect::from_min_max(Pos2::new(0.0, pad_y), Pos2::new(1.0, (pad_y + visible_h).min(1.0)))
+        let v_span = tex_aspect / rect_aspect;
+        let v_pad = (1.0 - v_span) * y_bias.clamp(0.0, 1.0);
+        Rect::from_min_max(Pos2::new(0.0, v_pad), Pos2::new(1.0, (v_pad + v_span).min(1.0)))
     }
 }
 
-/// Paint a texture using center-crop aspect-fill with rounded corners.
+/// Compute symmetric center-cropped UV rect so an image of `tex_size` aspect-fills `rect_size`.
+pub fn aspect_fill_uv(tex_size: Vec2, rect_size: Vec2) -> Rect {
+    aspect_fill_uv_aligned(Rect::from_min_size(Pos2::ZERO, rect_size), tex_size, 0.5)
+}
+
+/// Paint a texture using aspect-fill with rounded corners and a configurable vertical crop bias.
+pub fn paint_rounded_image_aspect_fill_aligned(
+    ui: &egui::Ui,
+    rect: Rect,
+    corner_radius: CornerRadius,
+    tex_id: egui::TextureId,
+    tex_size: Vec2,
+    y_bias: f32,
+) {
+    let uv = aspect_fill_uv_aligned(rect, tex_size, y_bias);
+    egui::Image::new(egui::load::SizedTexture::new(tex_id, tex_size))
+        .uv(uv)
+        .corner_radius(corner_radius)
+        .paint_at(ui, rect);
+}
+
+/// Paint a texture using symmetric center-crop aspect-fill with rounded corners.
 pub fn paint_rounded_image_aspect_fill(
     ui: &egui::Ui,
     rect: Rect,
@@ -256,14 +290,28 @@ pub fn paint_rounded_image_aspect_fill(
     tex_id: egui::TextureId,
     tex_size: Vec2,
 ) {
-    let uv = aspect_fill_uv(rect, tex_size);
+    let uv = aspect_fill_uv(tex_size, rect.size());
     egui::Image::new(egui::load::SizedTexture::new(tex_id, tex_size))
         .uv(uv)
         .corner_radius(corner_radius)
         .paint_at(ui, rect);
 }
 
-/// Paint a texture using center-crop aspect-fill onto a specific `Painter`.
+/// Paint a texture using full uncropped UVs `(0,0) -> (1,1)` with rounded corners.
+pub fn paint_rounded_image_full(
+    ui: &egui::Ui,
+    rect: Rect,
+    corner_radius: CornerRadius,
+    tex_id: egui::TextureId,
+    tex_size: Vec2,
+) {
+    egui::Image::new(egui::load::SizedTexture::new(tex_id, tex_size))
+        .uv(Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)))
+        .corner_radius(corner_radius)
+        .paint_at(ui, rect);
+}
+
+/// Paint a texture using symmetric center-crop aspect-fill onto a specific `Painter`.
 pub fn paint_image_aspect_fill(
     painter: &egui::Painter,
     rect: Rect,
@@ -271,7 +319,7 @@ pub fn paint_image_aspect_fill(
     tex_size: Vec2,
     tint: Color32,
 ) {
-    let uv = aspect_fill_uv(rect, tex_size);
+    let uv = aspect_fill_uv(tex_size, rect.size());
     painter.image(tex_id, rect, uv, tint);
 }
 
@@ -365,6 +413,56 @@ pub fn paint_star_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
         mesh.add_triangle(0, 1 + i as u32, 1 + next as u32);
     }
     painter.add(egui::Shape::mesh(mesh));
+}
+
+/// Paint a crisp outlined circle info (`i`) icon inside `rect`.
+pub fn paint_info_circle_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let c = rect.center();
+    let s = rect.width().min(rect.height());
+    let r = s * 0.44;
+    painter.circle_stroke(c, r, Stroke::new(1.5, color));
+    // Dot above stem
+    painter.circle_filled(Pos2::new(c.x, c.y - r * 0.42), (s * 0.068).max(1.2), color);
+    // Crisp vertical stem
+    painter.line_segment(
+        [
+            Pos2::new(c.x, c.y - r * 0.10),
+            Pos2::new(c.x, c.y + r * 0.48),
+        ],
+        Stroke::new(1.65, color),
+    );
+}
+
+/// Paint a clean open clock arc (bottom-right gap) with two hands and a small `+` badge.
+pub fn paint_clock_plus_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let c = rect.center();
+    let s = rect.width().min(rect.height());
+    let r = s * 0.42;
+    let st = Stroke::new(1.5, color);
+
+    // Arc leaving a clean gap in the bottom-right quadrant (~0.06*PI to ~0.44*PI)
+    let start_a = 0.44 * std::f32::consts::PI;
+    let end_a = 2.06 * std::f32::consts::PI;
+    let segs = 28;
+    let pts: Vec<Pos2> = (0..=segs)
+        .map(|i| {
+            let t = i as f32 / segs as f32;
+            let a = start_a + (end_a - start_a) * t;
+            Pos2::new(c.x + r * a.cos(), c.y + r * a.sin())
+        })
+        .collect();
+    painter.add(egui::Shape::line(pts, st));
+
+    // Clock hands: vertical up + angled right-down
+    painter.line_segment([c, Pos2::new(c.x, c.y - r * 0.54)], st);
+    painter.line_segment([c, Pos2::new(c.x + r * 0.34, c.y + r * 0.22)], st);
+
+    // Small `+` neatly centered inside the bottom-right gap
+    let pc = Pos2::new(c.x + r * 0.68, c.y + r * 0.68);
+    let arm = (r * 0.30).max(2.2);
+    let plus_st = Stroke::new(1.5, color);
+    painter.line_segment([Pos2::new(pc.x - arm, pc.y), Pos2::new(pc.x + arm, pc.y)], plus_st);
+    painter.line_segment([Pos2::new(pc.x, pc.y - arm), Pos2::new(pc.x, pc.y + arm)], plus_st);
 }
 
 /// Paint a crisp filled right-pointing play triangle inside `rect`.
@@ -1202,4 +1300,56 @@ pub fn paint_region_flag_icon(painter: &egui::Painter, rect: Rect, code: &str) {
         Stroke::new(0.6, Color32::from_rgba_unmultiplied(255, 255, 255, 42)),
         egui::StrokeKind::Inside,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aspect_fill_uv_matching_2_to_3_returns_full_range() {
+        let uv = aspect_fill_uv(Vec2::new(200.0, 300.0), Vec2::new(118.0, 177.0));
+        assert_eq!(uv, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)));
+    }
+
+    #[test]
+    fn aspect_fill_uv_wide_texture_crops_x_symmetrically() {
+        let uv = aspect_fill_uv(Vec2::new(1600.0, 900.0), Vec2::new(200.0, 300.0));
+        assert!((uv.min.y - 0.0).abs() < 1e-5);
+        assert!((uv.max.y - 1.0).abs() < 1e-5);
+        let expected_span = (2.0 / 3.0) / (16.0 / 9.0);
+        let expected_pad = (1.0 - expected_span) * 0.5;
+        assert!((uv.min.x - expected_pad).abs() < 1e-4);
+        assert!((uv.max.x - (1.0 - expected_pad)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn aspect_fill_uv_tall_texture_crops_y_symmetrically() {
+        let uv = aspect_fill_uv(Vec2::new(500.0, 1000.0), Vec2::new(200.0, 300.0));
+        assert!((uv.min.x - 0.0).abs() < 1e-5);
+        assert!((uv.max.x - 1.0).abs() < 1e-5);
+        let expected_span = 0.5 / (2.0 / 3.0);
+        let expected_pad = (1.0 - expected_span) * 0.5;
+        assert!((uv.min.y - expected_pad).abs() < 1e-4);
+        assert!((uv.max.y - (1.0 - expected_pad)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn aspect_fill_uv_zero_dimensions_fall_back_safely() {
+        let full = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+        assert_eq!(aspect_fill_uv(Vec2::ZERO, Vec2::new(118.0, 177.0)), full);
+        assert_eq!(aspect_fill_uv(Vec2::new(200.0, 300.0), Vec2::ZERO), full);
+        assert_eq!(aspect_fill_uv(Vec2::new(-10.0, 300.0), Vec2::new(118.0, 177.0)), full);
+    }
+
+    #[test]
+    fn status_dot_colors_are_distinct_and_opaque() {
+        let colors: Vec<Color32> = WatchStatus::ALL.into_iter().map(status_dot_color).collect();
+        for (i, c) in colors.iter().enumerate() {
+            assert_eq!(c.a(), 255, "status dot color must be fully opaque");
+            for other in &colors[i + 1..] {
+                assert_ne!(c, other, "each WatchStatus must have a distinct dot color");
+            }
+        }
+    }
 }

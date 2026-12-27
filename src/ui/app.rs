@@ -14,7 +14,10 @@ use crate::imdb;
 use crate::media_service;
 use crate::models::{AppEvent, LibraryEntry, MediaCategory, MediaGenre, MediaItem, WatchStatus};
 use crate::ui::details_view::{DetailsAction, DetailsState, render_details_view};
-use crate::ui::discover::{DiscoverAction, DiscoverState, render_discover_view};
+use crate::ui::discover::{
+    BecauseWatchingShelfState, DiscoverAction, DiscoverState, format_watching_titles,
+    group_continue_watching_entries, render_discover_view,
+};
 use crate::ui::library::{LibraryAction, LibraryState, render_library_view};
 use crate::ui::poster_card::{StatusSheetAction, render_status_bottom_sheet};
 use crate::ui::settings_view::{SettingsAction, render_settings_view};
@@ -26,6 +29,8 @@ use crate::ui::update_modal::{
     UpdateModalAction, UpdateModalPhase, UpdateModalState, render_update_modal,
 };
 use crate::updater::{self, UpdateRelease};
+
+const APP_LOGO_PNG: &[u8] = include_bytes!("../assets/cinevault_logo.png");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveTab {
@@ -82,6 +87,7 @@ pub struct CineVaultApp {
     drive_tokens: Option<GoogleDriveTokens>,
     pending_pkce: Option<PkceSession>,
     is_syncing: bool,
+    sync_dirty: bool,
     last_drive_sync_error: Option<String>,
     pending_sync_deadline: Option<Instant>,
 
@@ -89,6 +95,10 @@ pub struct CineVaultApp {
     latest_update_release: Option<UpdateRelease>,
     update_modal: Option<UpdateModalState>,
     update_check_in_flight: bool,
+
+    // Embedded header brand logo texture
+    app_logo_texture: Option<egui::TextureHandle>,
+    app_logo_load_failed: bool,
 
     toast: Option<ToastBanner>,
 }
@@ -133,6 +143,11 @@ impl CineVaultApp {
             android_bridge::register_lifecycle_channel(life_tx);
         }
 
+        let initial_sync_error = drive_tokens
+            .as_ref()
+            .and_then(|t| t.last_sync_error.clone())
+            .filter(|s| !s.trim().is_empty());
+
         let mut app = Self {
             rt,
             paths,
@@ -168,11 +183,14 @@ impl CineVaultApp {
             drive_tokens,
             pending_pkce: None,
             is_syncing: false,
-            last_drive_sync_error: None,
+            sync_dirty: false,
+            last_drive_sync_error: initial_sync_error,
             pending_sync_deadline: None,
             latest_update_release: None,
             update_modal: None,
             update_check_in_flight: false,
+            app_logo_texture: None,
+            app_logo_load_failed: false,
             toast: None,
         };
 
@@ -201,7 +219,7 @@ impl CineVaultApp {
                 true,
                 egui_ctx.clone(),
             );
-            app.refresh_because_watching_recommendations(egui_ctx.clone());
+            app.refresh_because_watching_shelves(egui_ctx.clone());
             if imdb::needs_ratings_refresh(&app.db) {
                 app.spawn_imdb_refresh(egui_ctx.clone());
             }
@@ -219,92 +237,182 @@ impl CineVaultApp {
         self.continue_watching = self.db.get_continue_watching().unwrap_or_default();
         self.status_index = self.db.build_status_index().unwrap_or_default();
         self.imdb_ratings_count = self.db.imdb_ratings_count().unwrap_or(0);
-        self.sync_because_watching_seed();
+        log::info!(
+            "[Library] Reloaded {} library entries ({} watching)",
+            self.library_entries.len(),
+            self.continue_watching.len()
+        );
+        self.sync_because_watching_shelves();
     }
 
-    fn sync_because_watching_seed(&mut self) {
-        let found = self
-            .continue_watching
-            .iter()
-            .find_map(|e| MediaGenre::from_genres(&e.genres).map(|g| (e, g)));
+    fn build_shelf_group_key(
+        &self,
+        category: MediaCategory,
+        entries: &[LibraryEntry],
+    ) -> (String, String, Vec<MediaGenre>) {
+        let titles: Vec<String> = entries.iter().map(|e| e.title.clone()).collect();
+        let heading = format_watching_titles(&titles);
+        let mut key_parts = Vec::with_capacity(entries.len() + 1);
+        key_parts.push(format!("{category:?}"));
+        let mut genres = Vec::new();
 
-        if let Some((entry, genre)) = found {
-            let new_key = format!("{}:{}:{:?}", entry.tmdb_id, entry.imdb_id, genre);
-            if self.discover.because_watching_seed_key != new_key {
-                self.discover.because_watching_seed_key = new_key;
-                self.discover.because_watching_seed_title = entry.title.clone();
-                self.discover.because_watching_genre = Some(genre);
-                self.discover.because_watching_set = media_service::build_similar_genre_set(
-                    Vec::new(),
-                    self.discover.items.clone(),
-                    genre,
-                    &entry.imdb_id,
-                    entry.tmdb_id,
-                    &self.status_index,
-                    12,
-                );
-                self.discover.because_watching_loading = self.background_enabled;
-            }
-        } else {
-            self.discover.because_watching_seed_key.clear();
-            self.discover.because_watching_seed_title.clear();
-            self.discover.because_watching_genre = None;
-            self.discover.because_watching_set = crate::models::SimilarGenreSet::default();
-            self.discover.because_watching_loading = false;
-        }
-    }
-
-    fn refresh_because_watching_recommendations(&mut self, egui_ctx: Option<egui::Context>) {
-        self.sync_because_watching_seed();
-        let found = self
-            .continue_watching
-            .iter()
-            .find_map(|e| MediaGenre::from_genres(&e.genres).map(|g| (e.clone(), g)));
-        let Some((entry, genre)) = found else {
-            return;
-        };
-        if !self.background_enabled {
-            return;
-        }
-        self.discover.because_watching_loading = true;
-
-        let client = self.client.clone();
-        let db = self.db.clone();
-        let settings = self.settings.clone();
-        let status_index = self.status_index.clone();
-        let tx = self.event_tx.clone();
-
-        self.rt.spawn(async move {
-            match media_service::fetch_similar_by_genre(
-                &client,
-                &db,
-                &settings,
-                &status_index,
-                genre,
-                &entry.imdb_id,
-                entry.tmdb_id,
-                &entry.media_type,
-                12,
-            )
-            .await
+        for entry in entries {
+            let g = MediaGenre::from_genres(&entry.genres).or_else(|| {
+                let inferred =
+                    media_service::infer_genres_from_local_sources(entry, &self.db, &self.settings);
+                MediaGenre::from_genres(&inferred)
+            });
+            if let Some(genre) = g
+                && genre != MediaGenre::All
+                && !genres.contains(&genre)
             {
-                Ok(set) => {
-                    let _ = tx.send(AppEvent::BecauseWatchingLoaded {
-                        seed_tmdb_id: entry.tmdb_id,
-                        seed_imdb_id: entry.imdb_id,
-                        seed_title: entry.title,
-                        genre,
-                        set,
-                    });
-                }
-                Err(err) => {
-                    log::warn!("[BecauseWatching] Failed to load recommendations: {err}");
-                }
+                genres.push(genre);
             }
-            if let Some(ctx) = egui_ctx {
-                ctx.request_repaint();
+            key_parts.push(format!(
+                "{}:{}:{}:{:?}",
+                entry.tmdb_id, entry.imdb_id, entry.title, g
+            ));
+        }
+
+        (key_parts.join("|"), heading, genres)
+    }
+
+    /// Synchronize ordered category-grouped shelves (`Movie`, `WebSeries`, `Anime`).
+    /// Preserves already-loaded items when a shelf's `group_key` has not changed so
+    /// tab switches, `+1 Ep`, or opening Settings never flash empty shelves.
+    /// Returns `(category, group_key, heading_titles, entries)` for shelves needing network refresh.
+    fn sync_because_watching_shelves(
+        &mut self,
+    ) -> Vec<(MediaCategory, String, String, Vec<LibraryEntry>)> {
+        let groups = group_continue_watching_entries(&self.continue_watching);
+        let old_shelves = std::mem::take(&mut self.discover.because_watching_shelves);
+        let mut new_shelves = Vec::with_capacity(groups.len());
+        let mut needs_fetch = Vec::new();
+
+        for (category, entries) in groups {
+            let (group_key, heading_titles, local_genres) =
+                self.build_shelf_group_key(category, &entries);
+
+            if let Some(existing) = old_shelves
+                .iter()
+                .find(|s| s.category == category && s.group_key == group_key)
+            {
+                let mut kept = existing.clone();
+                kept.heading_titles = heading_titles.clone();
+                if kept.primary_genres.is_empty() && !local_genres.is_empty() {
+                    kept.primary_genres = local_genres;
+                }
+                let should_refetch = kept.items.is_empty() && !kept.is_loading;
+                if should_refetch && self.background_enabled {
+                    kept.is_loading = true;
+                    needs_fetch.push((category, group_key, heading_titles, entries));
+                }
+                new_shelves.push(kept);
+            } else {
+                let (cached_genres, cached_items) = media_service::build_cached_group_recommendations(
+                    &self.db,
+                    &self.settings,
+                    &self.status_index,
+                    category,
+                    &entries,
+                    &self.continue_watching,
+                    &self.discover.items,
+                    18,
+                );
+                let primary_genres = if cached_genres.is_empty() {
+                    local_genres
+                } else {
+                    cached_genres
+                };
+                let is_loading = self.background_enabled;
+                if self.background_enabled {
+                    needs_fetch.push((category, group_key.clone(), heading_titles.clone(), entries));
+                }
+                new_shelves.push(BecauseWatchingShelfState {
+                    category,
+                    group_key,
+                    heading_titles,
+                    primary_genres,
+                    items: cached_items,
+                    is_loading,
+                });
             }
-        });
+        }
+
+        self.discover.because_watching_shelves = new_shelves;
+        needs_fetch
+    }
+
+    fn refresh_because_watching_shelves(&mut self, egui_ctx: Option<egui::Context>) {
+        let to_fetch = self.sync_because_watching_shelves();
+        if !self.background_enabled || to_fetch.is_empty() {
+            return;
+        }
+
+        let all_watching = self.continue_watching.clone();
+        for (category, group_key, heading_titles, entries) in to_fetch {
+            let client = self.client.clone();
+            let db = self.db.clone();
+            let settings = self.settings.clone();
+            let status_index = self.status_index.clone();
+            let tx = self.event_tx.clone();
+            let all_watching_clone = all_watching.clone();
+            let ctx_clone = egui_ctx.clone();
+
+            self.rt.spawn(async move {
+                let handle = tokio::spawn(async move {
+                    media_service::fetch_similar_for_group(
+                        &client,
+                        &db,
+                        &settings,
+                        &status_index,
+                        category,
+                        entries,
+                        all_watching_clone,
+                        18,
+                    )
+                    .await
+                });
+                match handle.await {
+                    Ok(Ok((primary_genres, items))) => {
+                        let _ = tx.send(AppEvent::BecauseWatchingLoaded {
+                            category,
+                            group_key,
+                            heading_titles,
+                            primary_genres,
+                            items,
+                        });
+                    }
+                    Ok(Err(err)) => {
+                        log::warn!(
+                            "[BecauseWatching] Failed to load {category:?} shelf recommendations: {err}"
+                        );
+                        let _ = tx.send(AppEvent::BecauseWatchingLoaded {
+                            category,
+                            group_key,
+                            heading_titles,
+                            primary_genres: Vec::new(),
+                            items: Vec::new(),
+                        });
+                    }
+                    Err(join_err) => {
+                        log::error!(
+                            "[BecauseWatching] Task panicked for {category:?} shelf: {join_err}"
+                        );
+                        let _ = tx.send(AppEvent::BecauseWatchingLoaded {
+                            category,
+                            group_key,
+                            heading_titles,
+                            primary_genres: Vec::new(),
+                            items: Vec::new(),
+                        });
+                    }
+                }
+                if let Some(ctx) = ctx_clone {
+                    ctx.request_repaint();
+                }
+            });
+        }
     }
 
     fn show_toast(&mut self, message: impl Into<String>, is_error: bool) {
@@ -317,6 +425,9 @@ impl CineVaultApp {
 
     fn schedule_debounced_sync(&mut self) {
         if self.drive_tokens.is_some() && self.settings.google_drive_auto_sync {
+            if self.is_syncing {
+                self.sync_dirty = true;
+            }
             self.pending_sync_deadline = Some(Instant::now() + Duration::from_millis(3500));
         }
     }
@@ -414,16 +525,16 @@ impl CineVaultApp {
         self.autocomplete_open = false;
         let existing = self
             .db
-            .get_entry(item.tmdb_id, &item.media_type)
+            .get_entry_by_identity(
+                0,
+                item.tmdb_id,
+                &item.media_type,
+                &item.imdb_id,
+                &item.title,
+                &item.release_year,
+            )
             .ok()
-            .flatten()
-            .or_else(|| {
-                if !item.imdb_id.is_empty() {
-                    self.db.get_entry_by_imdb(&item.imdb_id).ok().flatten()
-                } else {
-                    None
-                }
-            });
+            .flatten();
         let fallback_providers =
             media_service::build_fallback_providers(&item, &self.settings.streaming_region);
         self.details = Some(DetailsState::open(
@@ -447,6 +558,7 @@ impl CineVaultApp {
             let enriched_imdb_id = enriched.imdb_id.clone();
             let enriched_title = enriched.title.clone();
             let enriched_media_type = enriched.media_type.clone();
+            let enriched_is_anime = enriched.is_anime || enriched.category() == MediaCategory::Anime;
 
             let _ = tx.send(AppEvent::DetailsLoaded {
                 item: Box::new(enriched),
@@ -463,6 +575,7 @@ impl CineVaultApp {
                     &settings,
                     &status_index,
                     g,
+                    enriched_is_anime,
                     &enriched_imdb_id,
                     enriched_tmdb_id,
                     &enriched_media_type,
@@ -663,7 +776,11 @@ impl CineVaultApp {
     }
 
     fn spawn_drive_sync(&mut self, egui_ctx: Option<egui::Context>) {
-        if self.is_syncing || self.drive_tokens.is_none() {
+        if self.drive_tokens.is_none() {
+            return;
+        }
+        if self.is_syncing {
+            self.sync_dirty = true;
             return;
         }
         self.is_syncing = true;
@@ -681,9 +798,9 @@ impl CineVaultApp {
                     let _ = tx.send(AppEvent::DriveSyncCompleted { summary, synced_at });
                 }
                 Err(err) => {
-                    let _ = tx.send(AppEvent::DriveSyncFailed {
-                        error: err.to_string(),
-                    });
+                    let msg = err.to_string();
+                    google_drive::record_sync_error(&tokens_path, &msg);
+                    let _ = tx.send(AppEvent::DriveSyncFailed { error: msg });
                 }
             }
             if let Some(ctx) = egui_ctx {
@@ -722,11 +839,13 @@ impl CineVaultApp {
                             self.discover.items = items;
                             self.discover.last_auto_fetch_len = usize::MAX;
                         }
-                        if self.discover.because_watching_genre.is_some()
-                            && self.discover.because_watching_set.all.is_empty()
+                        if self
+                            .discover
+                            .because_watching_shelves
+                            .iter()
+                            .any(|s| s.items.is_empty())
                         {
-                            self.discover.because_watching_seed_key.clear();
-                            self.sync_because_watching_seed();
+                            let _ = self.sync_because_watching_shelves();
                         }
                     }
                 }
@@ -741,18 +860,32 @@ impl CineVaultApp {
                     self.show_toast(toast_msg, true);
                 }
                 AppEvent::BecauseWatchingLoaded {
-                    seed_tmdb_id,
-                    seed_imdb_id,
-                    seed_title,
-                    genre,
-                    set,
+                    category,
+                    group_key,
+                    heading_titles,
+                    primary_genres,
+                    mut items,
                 } => {
-                    let expected = format!("{seed_tmdb_id}:{seed_imdb_id}:{genre:?}");
-                    if self.discover.because_watching_seed_key == expected {
-                        self.discover.because_watching_seed_title = seed_title;
-                        self.discover.because_watching_genre = Some(genre);
-                        self.discover.because_watching_set = set;
-                        self.discover.because_watching_loading = false;
+                    let target_is_anime = category == MediaCategory::Anime;
+                    items.retain(|item| {
+                        let item_is_anime =
+                            item.is_anime || item.category() == MediaCategory::Anime;
+                        item_is_anime == target_is_anime
+                    });
+                    if let Some(shelf) = self
+                        .discover
+                        .because_watching_shelves
+                        .iter_mut()
+                        .find(|s| s.category == category && s.group_key == group_key)
+                    {
+                        shelf.heading_titles = heading_titles;
+                        if !primary_genres.is_empty() {
+                            shelf.primary_genres = primary_genres;
+                        }
+                        if !items.is_empty() || shelf.items.is_empty() {
+                            shelf.items = items;
+                        }
+                        shelf.is_loading = false;
                     }
                 }
                 AppEvent::DetailsSimilarLoaded {
@@ -838,6 +971,7 @@ impl CineVaultApp {
                     self.drive_tokens =
                         GoogleDriveTokens::load(&self.paths.google_drive_tokens_path);
                     self.reload_library_cache();
+                    self.refresh_because_watching_shelves(Some(ctx.clone()));
                     self.show_toast(
                         format!(
                             "Drive synced (+{} / ~{} / -{}) at {}",
@@ -845,11 +979,21 @@ impl CineVaultApp {
                         ),
                         false,
                     );
+                    if self.sync_dirty && self.drive_tokens.is_some() {
+                        self.sync_dirty = false;
+                        self.spawn_drive_sync(Some(ctx.clone()));
+                    }
                 }
                 AppEvent::DriveSyncFailed { error } => {
                     self.is_syncing = false;
                     self.last_drive_sync_error = Some(error.clone());
+                    self.drive_tokens =
+                        GoogleDriveTokens::load(&self.paths.google_drive_tokens_path);
                     self.show_toast(format!("Drive sync error: {error}"), true);
+                    if self.sync_dirty && self.drive_tokens.is_some() {
+                        self.sync_dirty = false;
+                        self.spawn_drive_sync(Some(ctx.clone()));
+                    }
                 }
                 AppEvent::ImdbDatasetRefreshed { row_count } => {
                     self.imdb_ratings_count = row_count;
@@ -1062,7 +1206,14 @@ impl CineVaultApp {
     fn apply_status_change(&mut self, item: &MediaItem, status: WatchStatus, egui_ctx: Option<egui::Context>) {
         let existing = self
             .db
-            .get_entry(item.tmdb_id, &item.media_type)
+            .get_entry_by_identity(
+                0,
+                item.tmdb_id,
+                &item.media_type,
+                &item.imdb_id,
+                &item.title,
+                &item.release_year,
+            )
             .ok()
             .flatten();
         let mut entry = if let Some(mut e) = existing {
@@ -1081,7 +1232,7 @@ impl CineVaultApp {
             return;
         }
         self.reload_library_cache();
-        self.refresh_because_watching_recommendations(egui_ctx);
+        self.refresh_because_watching_shelves(egui_ctx);
         self.schedule_debounced_sync();
         self.show_toast(
             format!("{} -> {}", entry.title, entry.status.as_str()),
@@ -1089,14 +1240,58 @@ impl CineVaultApp {
         );
     }
 
-    fn remove_entry(&mut self, tmdb_id: i64, media_type: &str) {
-        match self.db.remove_library_entry(tmdb_id, media_type) {
+    fn remove_entry_by_identity(
+        &mut self,
+        row_id: i64,
+        tmdb_id: i64,
+        media_type: &str,
+        imdb_id: &str,
+        title: &str,
+        release_year: &str,
+        egui_ctx: Option<egui::Context>,
+    ) {
+        match self.db.remove_library_entry_by_identity(
+            row_id,
+            tmdb_id,
+            media_type,
+            imdb_id,
+            title,
+            release_year,
+        ) {
             Ok(_) => {
                 self.reload_library_cache();
+                self.refresh_because_watching_shelves(egui_ctx);
                 self.schedule_debounced_sync();
                 self.show_toast("Removed from library", false);
             }
             Err(err) => self.show_toast(format!("Remove failed: {err}"), true),
+        }
+    }
+
+    fn ensure_app_logo_texture(&mut self, ctx: &egui::Context) -> Option<egui::TextureId> {
+        if let Some(tex) = &self.app_logo_texture {
+            return Some(tex.id());
+        }
+        if self.app_logo_load_failed {
+            return None;
+        }
+        match image::load_from_memory(APP_LOGO_PNG) {
+            Ok(img) => {
+                let rgba = img.to_rgba8();
+                let size = [rgba.width() as usize, rgba.height() as usize];
+                let color_image = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+                let texture_opts = egui::TextureOptions::LINEAR
+                    .with_mipmap_mode(Some(egui::TextureFilter::Linear));
+                let handle = ctx.load_texture("cinevault_app_logo", color_image, texture_opts);
+                let id = handle.id();
+                self.app_logo_texture = Some(handle);
+                Some(id)
+            }
+            Err(err) => {
+                log::warn!("[App] Failed to decode embedded app logo PNG: {err}");
+                self.app_logo_load_failed = true;
+                None
+            }
         }
     }
 
@@ -1108,37 +1303,64 @@ impl CineVaultApp {
     ) -> Rect {
         let mut bar_rect = Rect::NOTHING;
         let top_pad = top_inset_dp.round().clamp(0.0, 64.0) as i8;
+        let logo_tex_id = self.ensure_app_logo_texture(ctx);
 
         let header_frame = egui::Frame::NONE
             .fill(theme::BG_WINDOW)
             .inner_margin(egui::Margin {
-                left: 14,
-                right: 10,
+                left: theme::HORIZONTAL_PAD as i8,
+                right: 6,
                 top: top_pad,
                 bottom: 0,
             })
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 let (row_rect, _) =
-                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 50.0), Sense::hover());
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 62.0), Sense::hover());
 
-                // Left: Gold film-reel vector icon (~22dp) + bold CineVault wordmark (~18sp)
+                // Left: Gold circular film-reel vault emblem (~24dp) + bold gold "CINEVAULT" wordmark (~18sp)
                 let logo_rect = Rect::from_center_size(
-                    Pos2::new(row_rect.min.x + 11.0, row_rect.center().y),
-                    Vec2::splat(22.0),
+                    Pos2::new(row_rect.min.x + 12.0, row_rect.center().y),
+                    Vec2::splat(25.0),
                 );
-                theme::paint_vault_logo_icon(ui.painter(), logo_rect, theme::PRIMARY);
-                ui.painter().text(
-                    Pos2::new(logo_rect.max.x + 8.0, row_rect.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    "CineVault",
-                    egui::FontId::proportional(18.0),
+                if let Some(tex_id) = logo_tex_id {
+                    ui.painter().image(
+                        tex_id,
+                        logo_rect,
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                } else {
+                    theme::paint_vault_logo_icon(ui.painter(), logo_rect, theme::PRIMARY);
+                }
+                let mut wordmark_job = egui::text::LayoutJob::default();
+                wordmark_job.append(
+                    "CINEVAULT",
+                    0.0,
+                    egui::text::TextFormat {
+                        font_id: egui::FontId::proportional(18.0),
+                        color: theme::PRIMARY,
+                        extra_letter_spacing: 2.0,
+                        ..Default::default()
+                    },
+                );
+                let wordmark_galley = ui.painter().layout_job(wordmark_job);
+                let wordmark_pos = Pos2::new(
+                    logo_rect.max.x + 10.0,
+                    row_rect.center().y - wordmark_galley.size().y * 0.5,
+                );
+                ui.painter()
+                    .galley(wordmark_pos, wordmark_galley.clone(), theme::PRIMARY);
+                // Crisp subtle horizontal offset overdraw for bold display weight
+                ui.painter().galley(
+                    Pos2::new(wordmark_pos.x + 0.65, wordmark_pos.y),
+                    wordmark_galley,
                     theme::PRIMARY,
                 );
 
-                // Right: 3 crisp action icons (Search, Filter/Sliders, Settings Gear)
-                let icon_box = Vec2::new(36.0, 36.0);
-                let icon_gap = 6.0;
+                // Right: 3 distinct gold-outlined vector icons with 44dp touch targets
+                let icon_box = Vec2::new(44.0, 44.0);
+                let icon_gap = 2.0;
                 let cy = row_rect.center().y;
 
                 let gear_rect = Rect::from_center_size(
@@ -1172,13 +1394,21 @@ impl CineVaultApp {
 
                 let search_active = self.global_search_open || !self.search_query.is_empty();
                 let search_fg = if search_active || search_resp.hovered() {
-                    theme::PRIMARY
+                    theme::PRIMARY_HOVER
                 } else {
-                    theme::TEXT_NAV_INACTIVE
+                    theme::PRIMARY
                 };
+                if search_active {
+                    let pill_rect = Rect::from_center_size(search_rect.center(), Vec2::splat(36.0));
+                    ui.painter().rect_filled(
+                        pill_rect,
+                        CornerRadius::same(10),
+                        theme::GOLD_GLOW_SOFT,
+                    );
+                }
                 theme::paint_search_icon(
                     ui.painter(),
-                    Rect::from_center_size(search_rect.center(), Vec2::splat(19.5)),
+                    Rect::from_center_size(search_rect.center(), Vec2::splat(20.5)),
                     search_fg,
                 );
 
@@ -1195,39 +1425,39 @@ impl CineVaultApp {
                     ActiveTab::Settings => false,
                 };
                 let filter_fg = if filter_active || filter_resp.hovered() {
-                    theme::PRIMARY
+                    theme::PRIMARY_HOVER
                 } else {
-                    theme::TEXT_NAV_INACTIVE
+                    theme::PRIMARY
                 };
                 theme::paint_filter_sliders_icon(
                     ui.painter(),
-                    Rect::from_center_size(filter_rect.center(), Vec2::splat(20.0)),
+                    Rect::from_center_size(filter_rect.center(), Vec2::splat(21.0)),
                     filter_fg,
                 );
 
                 let settings_active = self.active_tab == ActiveTab::Settings && self.details.is_none();
                 if settings_active {
-                    let pill_rect = Rect::from_center_size(gear_rect.center(), Vec2::splat(34.0));
+                    let pill_rect = Rect::from_center_size(gear_rect.center(), Vec2::splat(36.0));
                     ui.painter().rect_filled(
                         pill_rect,
-                        CornerRadius::same(8),
-                        Color32::from_rgba_unmultiplied(232, 176, 75, 28),
+                        CornerRadius::same(10),
+                        theme::GOLD_GLOW_SOFT,
                     );
                     ui.painter().rect_stroke(
                         pill_rect,
-                        CornerRadius::same(8),
+                        CornerRadius::same(10),
                         Stroke::new(1.0, Color32::from_rgba_unmultiplied(232, 176, 75, 70)),
                         egui::StrokeKind::Inside,
                     );
                 }
                 let gear_fg = if settings_active || gear_resp.hovered() {
-                    theme::PRIMARY
+                    theme::PRIMARY_HOVER
                 } else {
-                    theme::TEXT_NAV_INACTIVE
+                    theme::PRIMARY
                 };
                 theme::paint_settings_icon(
                     ui.painter(),
-                    Rect::from_center_size(gear_rect.center(), Vec2::splat(19.5)),
+                    Rect::from_center_size(gear_rect.center(), Vec2::splat(20.5)),
                     gear_fg,
                     settings_active,
                 );
@@ -1490,15 +1720,15 @@ impl CineVaultApp {
 
     fn render_bottom_nav(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, bottom_inset_dp: f32) {
         let bottom_pad = 4 + bottom_inset_dp.round().clamp(0.0, 48.0) as i8;
-        let nav_bg = Color32::from_rgb(14, 17, 24); // #0E1118
+        let nav_bg = theme::BG_WINDOW; // #080A0F
 
         let mut switch_discover_cat: Option<MediaCategory> = None;
 
         let frame_resp = egui::Frame::NONE
             .fill(nav_bg)
             .inner_margin(egui::Margin {
-                left: 2,
-                right: 2,
+                left: 4,
+                right: 4,
                 top: 2,
                 bottom: bottom_pad,
             })
@@ -1521,11 +1751,11 @@ impl CineVaultApp {
                         };
                         let col_w = cols[idx].available_width().max(52.0);
                         let (btn_rect, btn_resp) = cols[idx]
-                            .allocate_exact_size(Vec2::new(col_w, 56.0), Sense::click());
+                            .allocate_exact_size(Vec2::new(col_w, 64.0), Sense::click());
 
                         let icon_rect = Rect::from_center_size(
-                            Pos2::new(btn_rect.center().x, btn_rect.min.y + 20.0),
-                            Vec2::splat(20.0),
+                            Pos2::new(btn_rect.center().x, btn_rect.min.y + 22.0),
+                            Vec2::splat(22.0),
                         );
                         match idx {
                             0 => {
@@ -1546,10 +1776,10 @@ impl CineVaultApp {
                         }
 
                         cols[idx].painter().text(
-                            Pos2::new(btn_rect.center().x, btn_rect.min.y + 42.0),
+                            Pos2::new(btn_rect.center().x, btn_rect.min.y + 46.0),
                             egui::Align2::CENTER_CENTER,
                             label,
-                            egui::FontId::proportional(10.0),
+                            egui::FontId::proportional(10.5),
                             fg,
                         );
 
@@ -1599,6 +1829,7 @@ impl CineVaultApp {
         if let Some(cat) = switch_discover_cat {
             let changed = self.discover.selected_category != cat;
             self.discover.selected_category = cat;
+            self.discover.exclude_anime_in_discover = false;
             self.discover.hero_index = 0;
             self.discover.error_message = None;
             self.discover.page = 1;
@@ -1664,8 +1895,8 @@ impl eframe::App for CineVaultApp {
                 egui::Frame::central_panel(ui.style())
                     .fill(theme::BG_WINDOW)
                     .inner_margin(egui::Margin {
-                        left: 12,
-                        right: 12,
+                        left: theme::HORIZONTAL_PAD as i8,
+                        right: theme::HORIZONTAL_PAD as i8,
                         top: if show_home_top_bar {
                             10
                         } else {
@@ -1728,18 +1959,23 @@ impl eframe::App for CineVaultApp {
                                                 d.draft = entry;
                                             }
                                             self.reload_library_cache();
-                                            self.refresh_because_watching_recommendations(Some(
+                                            self.refresh_because_watching_shelves(Some(
                                                 ctx.clone(),
                                             ));
                                             self.schedule_debounced_sync();
                                             self.show_toast("Saved to Library", false);
                                         }
                                     }
-                                    DetailsAction::RemoveEntry {
-                                        tmdb_id,
-                                        media_type,
-                                    } => {
-                                        self.remove_entry(tmdb_id, &media_type);
+                                    DetailsAction::RemoveEntry(entry) => {
+                                        self.remove_entry_by_identity(
+                                            entry.id,
+                                            entry.tmdb_id,
+                                            &entry.media_type,
+                                            &entry.imdb_id,
+                                            &entry.title,
+                                            &entry.release_year,
+                                            Some(ctx.clone()),
+                                        );
                                         self.details = None;
                                     }
                                 }
@@ -1765,6 +2001,7 @@ impl eframe::App for CineVaultApp {
                                             ctx.request_repaint();
                                         }
                                         TrendingListAction::SwitchCategory(cat, genre) => {
+                                            self.discover.exclude_anime_in_discover = false;
                                             self.discover.items =
                                                 media_service::load_cached_discover(
                                                     &self.db,
@@ -1837,6 +2074,7 @@ impl eframe::App for CineVaultApp {
                                 ) {
                                     match act {
                                         DiscoverAction::SwitchFilter(cat, genre) => {
+                                            self.discover.exclude_anime_in_discover = false;
                                             self.discover.items =
                                                 media_service::load_cached_discover(
                                                     &self.db,
@@ -1884,9 +2122,16 @@ impl eframe::App for CineVaultApp {
                                             self.trending_list_open = true;
                                             ctx.request_repaint();
                                         }
-                                        DiscoverAction::OpenGenreDiscover(genre) => {
-                                            self.discover.selected_category = MediaCategory::All;
+                                        DiscoverAction::OpenGenreDiscover { category, genre } => {
+                                            let (target_category, exclude_anime) =
+                                                if category == MediaCategory::Anime {
+                                                    (MediaCategory::Anime, false)
+                                                } else {
+                                                    (MediaCategory::All, true)
+                                                };
+                                            self.discover.selected_category = target_category;
                                             self.discover.selected_genre = genre;
+                                            self.discover.exclude_anime_in_discover = exclude_anime;
                                             self.discover.hero_index = 0;
                                             self.discover.error_message = None;
                                             self.discover.page = 1;
@@ -1894,14 +2139,14 @@ impl eframe::App for CineVaultApp {
                                                 media_service::load_cached_discover(
                                                     &self.db,
                                                     &self.settings,
-                                                    MediaCategory::All,
+                                                    target_category,
                                                     genre,
                                                     1,
                                                 )
                                                 .unwrap_or_default();
                                             self.trending_list_open = true;
                                             self.spawn_discover_fetch(
-                                                MediaCategory::All,
+                                                target_category,
                                                 genre,
                                                 1,
                                                 false,
@@ -1925,13 +2170,20 @@ impl eframe::App for CineVaultApp {
                                         DiscoverAction::IncrementEpisode(entry) => {
                                             if self
                                                 .db
-                                                .increment_episode(
+                                                .increment_episode_by_identity(
+                                                    entry.id,
                                                     entry.tmdb_id,
                                                     &entry.media_type,
+                                                    &entry.imdb_id,
+                                                    &entry.title,
+                                                    &entry.release_year,
                                                 )
                                                 .is_ok()
                                             {
                                                 self.reload_library_cache();
+                                                self.refresh_because_watching_shelves(Some(
+                                                    ctx.clone(),
+                                                ));
                                                 self.schedule_debounced_sync();
                                             }
                                         }
@@ -1953,38 +2205,6 @@ impl eframe::App for CineVaultApp {
                                         LibraryAction::OpenDetails(item) => {
                                             self.open_details_for(item, Some(ctx.clone()));
                                         }
-                                        LibraryAction::OpenStatusSheet(item) => {
-                                            self.status_sheet_item = Some(item);
-                                        }
-                                        LibraryAction::IncrementEpisode(mut entry) => {
-                                            entry.increment_episode();
-                                            match self.db.upsert_library_entry(&mut entry) {
-                                                Ok(_) => {
-                                                    self.reload_library_cache();
-                                                    self.schedule_debounced_sync();
-                                                    let msg = if entry.status == WatchStatus::Completed {
-                                                        format!("{} -> Completed", entry.title)
-                                                    } else {
-                                                        format!(
-                                                            "{} -> S{} Ep {}",
-                                                            entry.title,
-                                                            entry.current_season,
-                                                            entry.current_episode
-                                                        )
-                                                    };
-                                                    self.show_toast(msg, false);
-                                                }
-                                                Err(err) => {
-                                                    self.show_toast(
-                                                        format!("Failed to update episode: {err}"),
-                                                        true,
-                                                    );
-                                                }
-                                            }
-                                        }
-                                        LibraryAction::RemoveEntry(tmdb_id, media_type) => {
-                                            self.remove_entry(tmdb_id, &media_type);
-                                        }
                                         LibraryAction::GoToDiscover => {
                                             self.active_tab = ActiveTab::Discover;
                                             self.last_non_settings_tab = ActiveTab::Discover;
@@ -2000,6 +2220,7 @@ impl eframe::App for CineVaultApp {
                                     self.drive_tokens.as_ref(),
                                     self.is_syncing,
                                     self.last_drive_sync_error.as_deref(),
+                                    self.library_entries.len(),
                                     self.imdb_ratings_count,
                                 ) {
                                     match act {
@@ -2101,7 +2322,15 @@ impl eframe::App for CineVaultApp {
                         self.status_sheet_item = None;
                     }
                     StatusSheetAction::Remove(item) => {
-                        self.remove_entry(item.tmdb_id, &item.media_type);
+                        self.remove_entry_by_identity(
+                            0,
+                            item.tmdb_id,
+                            &item.media_type,
+                            &item.imdb_id,
+                            &item.title,
+                            &item.release_year,
+                            Some(ctx.clone()),
+                        );
                         self.status_sheet_item = None;
                     }
                     StatusSheetAction::Close => {
@@ -2269,6 +2498,7 @@ mod tests {
                 app.drive_tokens.as_ref(),
                 app.is_syncing,
                 app.last_drive_sync_error.as_deref(),
+                app.library_entries.len(),
                 app.imdb_ratings_count,
             );
             app.render_bottom_nav(ui, &ctx, 0.0);
@@ -2442,12 +2672,11 @@ mod tests {
         assert_eq!(persisted_unknown.current_episode, 1);
         assert_eq!(persisted_unknown.episodes_in_current_season(), 0);
 
-        // Headless 2-column Library card render with all 3 entry types + sort menu + overflow menu
+        // Headless 3-column Library poster grid render with all 3 entry types + sort menu
         let ctx = egui::Context::default();
         theme::apply_noir_gold_theme(&ctx);
         let mut app = CineVaultApp::with_parts(paths, db, Some(ctx.clone()), false);
         app.library_state.sort_menu_open = true;
-        app.library_state.overflow_menu_key = Some(persisted.item_key());
         let raw_input = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(412.0, 915.0))),
             ..Default::default()
@@ -2506,6 +2735,7 @@ mod tests {
                 None,
                 false,
                 Some("HTTP 401 unauthorized"),
+                app.library_entries.len(),
                 app.imdb_ratings_count,
             );
             app.render_bottom_nav(ui, &ctx, 0.0);
@@ -2534,6 +2764,7 @@ mod tests {
                 Some(&tokens),
                 false,
                 Some("Network timeout"),
+                app.library_entries.len(),
                 app.imdb_ratings_count,
             );
         });
@@ -2568,6 +2799,130 @@ mod tests {
                 );
             }
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn format_watching_titles_dedups_and_joins_cleanly() {
+        assert_eq!(format_watching_titles(&[]), "");
+        assert_eq!(format_watching_titles(&["Dune: Part Two".into()]), "Dune: Part Two");
+        assert_eq!(
+            format_watching_titles(&["X".into(), "Y".into()]),
+            "X & Y"
+        );
+        assert_eq!(
+            format_watching_titles(&["X".into(), "Y".into(), "Z".into()]),
+            "X, Y & Z"
+        );
+        assert_eq!(
+            format_watching_titles(&["A".into(), "b".into(), "B".into(), "C".into(), "D".into()]),
+            "A, b, C & D"
+        );
+    }
+
+    #[test]
+    fn because_watching_shelves_group_by_category_order_and_render_headless() {
+        let dir = std::env::temp_dir().join("cinevault_bw_groups_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = AppPaths::from_base_dir(&dir);
+        paths.ensure_dirs().unwrap();
+        let db = Database::open_in_memory().unwrap();
+
+        let make_watching = |tmdb: i64, mt: &str, anime: bool, title: &str, imdb: &str, ts: &str| {
+            LibraryEntry {
+                tmdb_id: tmdb,
+                media_type: mt.into(),
+                is_anime: anime,
+                title: title.into(),
+                imdb_id: imdb.into(),
+                status: WatchStatus::Watching,
+                date_added: ts.into(),
+                date_updated: ts.into(),
+                ..Default::default()
+            }
+        };
+
+        // Case 1: Dune (Movie, newer) + The Mentalist (WebSeries, older) -> 2 shelves ordered by date_updated DESC
+        let mut dune = make_watching(1, "movie", false, "Dune: Part Two", "tt15239678", "2026-12-20T10:00:00Z");
+        let mut mentalist = make_watching(2, "tv", false, "The Mentalist", "tt1196946", "2026-12-19T10:00:00Z");
+        mentalist.genres = vec!["Crime".into(), "Mystery".into()];
+        db.upsert_library_entry(&mut dune).unwrap();
+        db.upsert_library_entry(&mut mentalist).unwrap();
+
+        let ctx = egui::Context::default();
+        theme::apply_noir_gold_theme(&ctx);
+        let mut app = CineVaultApp::with_parts(paths, db.clone(), Some(ctx.clone()), false);
+        assert_eq!(app.discover.because_watching_shelves.len(), 2);
+        assert_eq!(app.discover.because_watching_shelves[0].category, MediaCategory::Movie);
+        assert_eq!(app.discover.because_watching_shelves[0].heading_titles, "Dune: Part Two");
+        assert_eq!(app.discover.because_watching_shelves[1].category, MediaCategory::WebSeries);
+        assert_eq!(app.discover.because_watching_shelves[1].heading_titles, "The Mentalist");
+
+        // Headless render with 2 active shelves (one loading, one with items) must not panic
+        app.discover.because_watching_shelves[0].is_loading = true;
+        app.discover.because_watching_shelves[1].items = vec![MediaItem {
+            tmdb_id: 99,
+            media_type: "tv".into(),
+            title: "Sherlock".into(),
+            imdb_id: "tt1475582".into(),
+            genres: vec!["Crime".into()],
+            ..Default::default()
+        }];
+        let raw_input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(412.0, 915.0))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw_input, |ui| {
+            let _ = render_discover_view(
+                ui,
+                &mut app.discover,
+                &app.continue_watching,
+                &app.status_index,
+                &mut app.image_cache,
+                app.rt.handle(),
+                &app.client,
+                &app.event_tx,
+            );
+        });
+        out.textures_delta.clear();
+
+        // Case 2: Adding a 2nd Web Series X (newest) keeps 2 shelves with X & The Mentalist first
+        let mut show_x = make_watching(3, "tv", false, "Show X", "tt1111111", "2026-12-21T10:00:00Z");
+        db.upsert_library_entry(&mut show_x).unwrap();
+        app.reload_library_cache();
+        assert_eq!(app.discover.because_watching_shelves.len(), 2);
+        assert_eq!(app.discover.because_watching_shelves[0].category, MediaCategory::WebSeries);
+        assert_eq!(
+            app.discover.because_watching_shelves[0].heading_titles,
+            "Show X & The Mentalist"
+        );
+        assert_eq!(app.discover.because_watching_shelves[1].category, MediaCategory::Movie);
+
+        // Case 3: Adding Anime A + Anime movie B creates a 3rd Anime shelf (A & B)
+        let mut anime_a = make_watching(4, "tv", true, "Anime A", "tt2222222", "2026-12-22T10:00:00Z");
+        let mut anime_b = make_watching(5, "movie", true, "Anime B", "tt3333333", "2026-12-21T15:00:00Z");
+        db.upsert_library_entry(&mut anime_a).unwrap();
+        db.upsert_library_entry(&mut anime_b).unwrap();
+        app.reload_library_cache();
+        assert_eq!(app.discover.because_watching_shelves.len(), 3);
+        assert_eq!(app.discover.because_watching_shelves[0].category, MediaCategory::Anime);
+        assert_eq!(app.discover.because_watching_shelves[0].heading_titles, "Anime A & Anime B");
+        assert_eq!(app.discover.because_watching_shelves[1].category, MediaCategory::WebSeries);
+        assert_eq!(app.discover.because_watching_shelves[2].category, MediaCategory::Movie);
+
+        // Empty/failed BecauseWatchingLoaded event must still clear is_loading = false
+        app.discover.because_watching_shelves[2].is_loading = true;
+        let movie_key = app.discover.because_watching_shelves[2].group_key.clone();
+        let _ = app.event_tx.send(AppEvent::BecauseWatchingLoaded {
+            category: MediaCategory::Movie,
+            group_key: movie_key,
+            heading_titles: "Dune: Part Two".into(),
+            primary_genres: Vec::new(),
+            items: Vec::new(),
+        });
+        app.poll_async_channels(&ctx);
+        assert!(!app.discover.because_watching_shelves[2].is_loading);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

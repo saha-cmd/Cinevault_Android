@@ -57,6 +57,7 @@ pub fn render_settings_view(
     drive_tokens: Option<&GoogleDriveTokens>,
     is_syncing: bool,
     last_sync_error: Option<&str>,
+    local_count: usize,
     imdb_count: usize,
 ) -> Option<SettingsAction> {
     let mut action: Option<SettingsAction> = None;
@@ -117,6 +118,7 @@ pub fn render_settings_view(
         drive_tokens,
         is_syncing,
         last_sync_error,
+        local_count,
         &mut action,
     );
 
@@ -651,6 +653,7 @@ fn render_drive_hero_card(
     drive_tokens: Option<&GoogleDriveTokens>,
     is_syncing: bool,
     last_sync_error: Option<&str>,
+    local_count: usize,
     action: &mut Option<SettingsAction>,
 ) {
     let rounding = CornerRadius::same(16);
@@ -785,9 +788,24 @@ fn render_drive_hero_card(
                         .color(theme::TEXT_MUTED)
                         .size(11.5),
                 );
-                if let Some(err) = last_sync_error
-                    && !err.trim().is_empty()
-                {
+                let counts_txt = match tokens.last_remote_count {
+                    Some(remote) => format!("Local: {local_count} | Last remote: {remote}"),
+                    None => format!("Local: {local_count} | Last remote: -"),
+                };
+                ui.label(
+                    egui::RichText::new(counts_txt)
+                        .color(theme::TEXT_MUTED)
+                        .size(11.5),
+                );
+                let persisted_err = last_sync_error
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        tokens
+                            .last_sync_error
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                    });
+                if let Some(err) = persisted_err {
                     ui.add_space(4.0);
                     ui.label(
                         egui::RichText::new(format!("Sync error: {err}"))

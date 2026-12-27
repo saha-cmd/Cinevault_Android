@@ -7,8 +7,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 use thiserror::Error;
 
 use crate::models::{
-    DeletedLibraryItem, ExportEnvelope, LibraryEntry, SyncMergeSummary, WatchStatus,
-    compute_item_key, now_timestamp, parse_timestamp,
+    DeletedLibraryItem, ExportEnvelope, LibraryEntry, SyncMergeReport, SyncMergeSummary,
+    WatchStatus, compute_canonical_item_key, compute_item_key, is_real_tmdb_id,
+    normalize_media_type, now_timestamp, parse_timestamp,
 };
 
 const TOMBSTONE_RETENTION_DAYS: i64 = 90;
@@ -43,16 +44,17 @@ pub struct LibraryStatusIndex {
 
 impl LibraryStatusIndex {
     pub fn status_for(&self, tmdb_id: i64, media_type: &str, imdb_id: &str) -> Option<WatchStatus> {
-        if tmdb_id > 0 {
-            let key = compute_item_key(tmdb_id, media_type, imdb_id);
+        let trimmed_imdb = imdb_id.trim();
+        if !trimmed_imdb.is_empty()
+            && let Some(&st) = self.by_imdb.get(&trimmed_imdb.to_ascii_lowercase())
+        {
+            return Some(st);
+        }
+        if is_real_tmdb_id(tmdb_id) {
+            let key = compute_item_key(tmdb_id, media_type, "");
             if let Some(&st) = self.by_key.get(&key) {
                 return Some(st);
             }
-        }
-        if !imdb_id.trim().is_empty()
-            && let Some(&st) = self.by_imdb.get(imdb_id.trim())
-        {
-            return Some(st);
         }
         None
     }
@@ -109,11 +111,11 @@ impl Database {
     }
 
     fn init_schema(&self) -> Result<(), DbError> {
-        let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        let mut conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS library (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                tmdb_id INTEGER NOT NULL,
+                tmdb_id INTEGER NOT NULL DEFAULT 0,
                 media_type TEXT NOT NULL,
                 is_anime INTEGER NOT NULL DEFAULT 0,
                 title TEXT NOT NULL,
@@ -140,7 +142,7 @@ impl Database {
                 paused_at_seconds INTEGER NOT NULL DEFAULT 0,
                 date_added TEXT NOT NULL,
                 date_updated TEXT NOT NULL,
-                UNIQUE(tmdb_id, media_type)
+                extra_json TEXT NOT NULL DEFAULT '{}'
             );
 
             CREATE TABLE IF NOT EXISTS library_tombstones (
@@ -161,11 +163,21 @@ impl Database {
                 tconst TEXT PRIMARY KEY,
                 average_rating REAL NOT NULL,
                 num_votes INTEGER NOT NULL
-            );
+            );",
+        )?;
 
-            CREATE INDEX IF NOT EXISTS idx_library_status ON library(status);
-            CREATE INDEX IF NOT EXISTS idx_library_updated ON library(date_updated);
-            CREATE INDEX IF NOT EXISTS idx_library_imdb ON library(imdb_id);",
+        migrate_library_table_if_needed(&mut conn)?;
+
+        conn.execute_batch(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_library_tmdb_pos
+                ON library(tmdb_id, media_type)
+                WHERE tmdb_id > 0 AND tmdb_id < 100000000;
+             CREATE UNIQUE INDEX IF NOT EXISTS idx_library_imdb_fallback
+                ON library(imdb_id, media_type)
+                WHERE imdb_id != '';
+             CREATE INDEX IF NOT EXISTS idx_library_status ON library(status);
+             CREATE INDEX IF NOT EXISTS idx_library_updated ON library(date_updated);
+             CREATE INDEX IF NOT EXISTS idx_library_imdb ON library(imdb_id);",
         )?;
         Ok(())
     }
@@ -184,13 +196,44 @@ impl Database {
         upsert_entry_inner(&conn, entry)
     }
 
-    /// Fetch a single entry by `(tmdb_id, media_type)`.
+    /// Fetch a single entry by primary-key row `id`.
+    pub fn get_entry_by_id(&self, id: i64) -> Result<Option<LibraryEntry>, DbError> {
+        if id <= 0 {
+            return Ok(None);
+        }
+        let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        get_entry_by_id_inner(&conn, id)
+    }
+
+    /// Fetch a single entry using canonical identity matching (row `id`, `imdb_id`, real `tmdb_id`, or `title+year`).
+    pub fn get_entry_by_identity(
+        &self,
+        row_id: i64,
+        tmdb_id: i64,
+        media_type: &str,
+        imdb_id: &str,
+        title: &str,
+        release_year: &str,
+    ) -> Result<Option<LibraryEntry>, DbError> {
+        let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        if row_id > 0
+            && let Some(e) = get_entry_by_id_inner(&conn, row_id)?
+        {
+            return Ok(Some(e));
+        }
+        find_matching_local(&conn, tmdb_id, media_type, imdb_id, title, release_year)
+    }
+
+    /// Fetch a single entry by positive `(tmdb_id, media_type)`.
     pub fn get_entry(&self, tmdb_id: i64, media_type: &str) -> Result<Option<LibraryEntry>, DbError> {
+        if tmdb_id <= 0 {
+            return Ok(None);
+        }
         let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
         get_entry_inner(&conn, tmdb_id, media_type)
     }
 
-    /// Fetch a single entry by IMDb ID (`tt...`).
+    /// Fetch a single entry by IMDb ID (`tt...`, case-insensitive).
     pub fn get_entry_by_imdb(&self, imdb_id: &str) -> Result<Option<LibraryEntry>, DbError> {
         let trimmed = imdb_id.trim();
         if trimmed.is_empty() {
@@ -198,7 +241,7 @@ impl Database {
         }
         let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
         conn.query_row(
-            &format!("{SELECT_LIBRARY_COLUMNS} FROM library WHERE imdb_id = ?1 LIMIT 1"),
+            &format!("{SELECT_LIBRARY_COLUMNS} FROM library WHERE LOWER(TRIM(imdb_id)) = LOWER(?1) LIMIT 1"),
             params![trimmed],
             row_to_library_entry,
         )
@@ -245,20 +288,75 @@ impl Database {
                 WatchStatus::Dropped => index.counts.dropped += 1,
             }
             index.by_key.insert(e.item_key(), e.status);
+            if is_real_tmdb_id(e.tmdb_id) {
+                index
+                    .by_key
+                    .insert(compute_item_key(e.tmdb_id, &e.media_type, ""), e.status);
+            }
             if !e.imdb_id.trim().is_empty() {
-                index.by_imdb.insert(e.imdb_id.trim().to_string(), e.status);
+                index
+                    .by_imdb
+                    .insert(e.imdb_id.trim().to_ascii_lowercase(), e.status);
             }
         }
         Ok(index)
     }
 
-    /// Update status for an existing library entry (returns updated entry if present).
+    /// Persist inferred `genres` onto an existing library row ONLY when its current `genres`
+    /// column is empty (`''` or `'[]'`). Does NOT modify `date_updated`, `status`, or trigger sync.
+    pub fn update_entry_genres_if_empty(
+        &self,
+        tmdb_id: i64,
+        media_type: &str,
+        imdb_id: &str,
+        genres: &[String],
+    ) -> Result<bool, DbError> {
+        let cleaned: Vec<String> = genres
+            .iter()
+            .map(|g| g.trim().to_string())
+            .filter(|g| !g.is_empty())
+            .collect();
+        if cleaned.is_empty() {
+            return Ok(false);
+        }
+        let genres_json = serde_json::to_string(&cleaned)?;
+        let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        let updated = if tmdb_id > 0 {
+            conn.execute(
+                "UPDATE library SET genres = ?1
+                 WHERE tmdb_id = ?2 AND media_type = ?3
+                   AND (genres IS NULL OR TRIM(genres) = '' OR TRIM(genres) = '[]')",
+                params![genres_json, tmdb_id, media_type],
+            )?
+        } else {
+            0
+        };
+        if updated > 0 {
+            return Ok(true);
+        }
+        let trimmed_imdb = imdb_id.trim();
+        if !trimmed_imdb.is_empty() {
+            let by_imdb = conn.execute(
+                "UPDATE library SET genres = ?1
+                 WHERE LOWER(imdb_id) = LOWER(?2)
+                   AND (genres IS NULL OR TRIM(genres) = '' OR TRIM(genres) = '[]')",
+                params![genres_json, trimmed_imdb],
+            )?;
+            return Ok(by_imdb > 0);
+        }
+        Ok(false)
+    }
+
+    /// Update status for an existing library entry (matches positive `tmdb_id` safely).
     pub fn update_status(
         &self,
         tmdb_id: i64,
         media_type: &str,
         status: WatchStatus,
     ) -> Result<Option<LibraryEntry>, DbError> {
+        if tmdb_id <= 0 {
+            return Ok(None);
+        }
         let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
         let Some(mut entry) = get_entry_inner(&conn, tmdb_id, media_type)? else {
             return Ok(None);
@@ -273,14 +371,24 @@ impl Database {
         Ok(Some(entry))
     }
 
-    /// Advance an entry by +1 episode (with season rollover / auto-complete) and persist.
-    pub fn increment_episode(
+    /// Advance an entry by +1 episode using canonical row identity and persist.
+    pub fn increment_episode_by_identity(
         &self,
+        row_id: i64,
         tmdb_id: i64,
         media_type: &str,
+        imdb_id: &str,
+        title: &str,
+        release_year: &str,
     ) -> Result<Option<LibraryEntry>, DbError> {
         let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
-        let Some(mut entry) = get_entry_inner(&conn, tmdb_id, media_type)? else {
+        let existing = if row_id > 0 {
+            get_entry_by_id_inner(&conn, row_id)?
+        } else {
+            None
+        }
+        .or(find_matching_local(&conn, tmdb_id, media_type, imdb_id, title, release_year)?);
+        let Some(mut entry) = existing else {
             return Ok(None);
         };
         entry.increment_episode();
@@ -288,33 +396,67 @@ impl Database {
         Ok(Some(entry))
     }
 
-    /// Delete an entry and write a 90-day tombstone for bidirectional Drive sync.
-    pub fn remove_library_entry(&self, tmdb_id: i64, media_type: &str) -> Result<bool, DbError> {
+    /// Advance an entry by +1 episode (with season rollover / auto-complete) and persist.
+    pub fn increment_episode(
+        &self,
+        tmdb_id: i64,
+        media_type: &str,
+    ) -> Result<Option<LibraryEntry>, DbError> {
+        if tmdb_id <= 0 {
+            return Ok(None);
+        }
+        self.increment_episode_by_identity(0, tmdb_id, media_type, "", "", "")
+    }
+
+    /// Delete an entry by canonical identity (`id`, `imdb_id`, real `tmdb_id`, or `title+year`)
+    /// and write a 90-day tombstone for bidirectional Drive sync.
+    pub fn remove_library_entry_by_identity(
+        &self,
+        row_id: i64,
+        tmdb_id: i64,
+        media_type: &str,
+        imdb_id: &str,
+        title: &str,
+        release_year: &str,
+    ) -> Result<bool, DbError> {
         let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
-        let existing = get_entry_inner(&conn, tmdb_id, media_type)?;
-        let imdb_id = existing.as_ref().map(|e| e.imdb_id.clone()).unwrap_or_default();
-        let rows = conn.execute(
-            "DELETE FROM library WHERE tmdb_id = ?1 AND media_type = ?2",
-            params![tmdb_id, media_type],
-        )?;
-        if rows > 0 || existing.is_some() {
-            let key = compute_item_key(tmdb_id, media_type, &imdb_id);
+        let existing = if row_id > 0 {
+            get_entry_by_id_inner(&conn, row_id)?
+        } else {
+            None
+        }
+        .or(find_matching_local(&conn, tmdb_id, media_type, imdb_id, title, release_year)?);
+
+        let Some(target) = existing else {
+            return Ok(false);
+        };
+        let rows = conn.execute("DELETE FROM library WHERE id = ?1", params![target.id])?;
+        if rows > 0 {
+            let key = target.item_key();
             let deleted_at = now_timestamp();
-            conn.execute(
-                "INSERT INTO library_tombstones (item_key, imdb_id, tmdb_id, media_type, deleted_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT(item_key) DO UPDATE SET
-                    imdb_id = excluded.imdb_id,
-                    tmdb_id = excluded.tmdb_id,
-                    media_type = excluded.media_type,
-                    deleted_at = excluded.deleted_at",
-                params![key, imdb_id, tmdb_id, media_type, deleted_at],
+            upsert_tombstone_inner(
+                &conn,
+                &DeletedLibraryItem {
+                    item_key: key,
+                    imdb_id: target.imdb_id.trim().to_ascii_lowercase(),
+                    tmdb_id: target.tmdb_id,
+                    media_type: normalize_media_type(&target.media_type),
+                    deleted_at,
+                },
             )?;
             prune_expired_tombstones_inner(&conn)?;
             Ok(true)
         } else {
             Ok(false)
         }
+    }
+
+    /// Delete an entry by positive `(tmdb_id, media_type)` and write a 90-day tombstone.
+    pub fn remove_library_entry(&self, tmdb_id: i64, media_type: &str) -> Result<bool, DbError> {
+        if tmdb_id <= 0 {
+            return Ok(false);
+        }
+        self.remove_library_entry_by_identity(0, tmdb_id, media_type, "", "", "")
     }
 
     /// List active (non-expired) tombstones.
@@ -343,25 +485,36 @@ impl Database {
 
     /// Merge remote Drive / backup JSON payload (`v2`, `v1`, raw `LibraryEntry[]`, or `{}`).
     pub fn merge_remote_sync(&self, raw_json: &str) -> Result<SyncMergeSummary, DbError> {
+        Ok(self.merge_remote_sync_detailed(raw_json)?.summary)
+    }
+
+    /// Merge remote Drive / backup JSON payload returning honest before/after/remote counts.
+    pub fn merge_remote_sync_detailed(&self, raw_json: &str) -> Result<SyncMergeReport, DbError> {
         let payload = parse_sync_payload(raw_json)?;
+        let remote_count = payload.items.len();
+        let remote_deleted_count = payload.deleted_items.len();
         let mut conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
         prune_expired_tombstones_inner(&conn)?;
 
         let tx = conn.transaction()?;
+        let before_count = count_library_rows(&tx)?;
         let mut summary = SyncMergeSummary::default();
+        let mut blocked_by_tombstone = 0usize;
 
-        // 1. Apply remote deletions
+        // 1. Apply remote deletions using canonical matching and delete by row `id`
         for del in payload.deleted_items {
             if !is_tombstone_fresh(&del.deleted_at) {
                 continue;
             }
+            let norm_mt = normalize_media_type(&del.media_type);
+            let norm_imdb = del.imdb_id.trim().to_ascii_lowercase();
             let key = if del.item_key.trim().is_empty() {
-                compute_item_key(del.tmdb_id, &del.media_type, &del.imdb_id)
+                compute_item_key(del.tmdb_id, &norm_mt, &norm_imdb)
             } else {
-                del.item_key.clone()
+                del.item_key.trim().to_string()
             };
 
-            let local = find_matching_local(&tx, del.tmdb_id, &del.media_type, &del.imdb_id)?;
+            let local = find_matching_local(&tx, del.tmdb_id, &norm_mt, &norm_imdb, "", "")?;
             if let Some(local_entry) = local {
                 let remote_del_ts = parse_timestamp(&del.deleted_at);
                 let local_upd_ts = parse_timestamp(&local_entry.date_updated);
@@ -371,29 +524,28 @@ impl Database {
                     _ => false,
                 };
                 if remote_is_newer {
-                    tx.execute(
-                        "DELETE FROM library WHERE tmdb_id = ?1 AND media_type = ?2",
-                        params![local_entry.tmdb_id, local_entry.media_type],
-                    )?;
+                    tx.execute("DELETE FROM library WHERE id = ?1", params![local_entry.id])?;
                     upsert_tombstone_inner(
                         &tx,
                         &DeletedLibraryItem {
-                            item_key: key,
-                            imdb_id: if del.imdb_id.is_empty() {
-                                local_entry.imdb_id
+                            item_key: if !local_entry.imdb_id.trim().is_empty()
+                                || is_real_tmdb_id(local_entry.tmdb_id)
+                            {
+                                local_entry.item_key()
                             } else {
-                                del.imdb_id
+                                key
+                            },
+                            imdb_id: if norm_imdb.is_empty() {
+                                local_entry.imdb_id.trim().to_ascii_lowercase()
+                            } else {
+                                norm_imdb
                             },
                             tmdb_id: if del.tmdb_id == 0 {
                                 local_entry.tmdb_id
                             } else {
                                 del.tmdb_id
                             },
-                            media_type: if del.media_type.is_empty() {
-                                local_entry.media_type
-                            } else {
-                                del.media_type
-                            },
+                            media_type: norm_mt,
                             deleted_at: del.deleted_at,
                         },
                     )?;
@@ -404,9 +556,9 @@ impl Database {
                     &tx,
                     &DeletedLibraryItem {
                         item_key: key,
-                        imdb_id: del.imdb_id,
+                        imdb_id: norm_imdb,
                         tmdb_id: del.tmdb_id,
-                        media_type: del.media_type,
+                        media_type: norm_mt,
                         deleted_at: del.deleted_at,
                     },
                 )?;
@@ -415,19 +567,29 @@ impl Database {
 
         // 2. Apply remote items
         for mut remote in payload.items {
+            remote.imdb_id = remote.imdb_id.trim().to_string();
             if remote.media_type.trim().is_empty() {
                 remote.media_type = if remote.is_anime {
                     "tv".to_string()
                 } else {
                     "movie".to_string()
                 };
+            } else {
+                remote.media_type = normalize_media_type(&remote.media_type);
             }
             remote.clamp_progress();
             let remote_key = remote.item_key();
 
             // Check local tombstone before inserting
-            if let Some(tomb) = find_tombstone(&tx, &remote_key, remote.tmdb_id, &remote.media_type, &remote.imdb_id)?
-                && is_tombstone_fresh(&tomb.deleted_at)
+            if let Some(tomb) = find_tombstone(
+                &tx,
+                &remote_key,
+                remote.tmdb_id,
+                &remote.media_type,
+                &remote.imdb_id,
+                &remote.title,
+                &remote.release_year,
+            )? && is_tombstone_fresh(&tomb.deleted_at)
             {
                 let tomb_ts = parse_timestamp(&tomb.deleted_at);
                 let rem_ts = parse_timestamp(&remote.date_updated);
@@ -437,6 +599,7 @@ impl Database {
                 };
                 if !remote_resurrects {
                     summary.unchanged += 1;
+                    blocked_by_tombstone += 1;
                     continue;
                 }
                 tx.execute(
@@ -445,39 +608,35 @@ impl Database {
                 )?;
             }
 
-            if let Some(local) = find_matching_local(&tx, remote.tmdb_id, &remote.media_type, &remote.imdb_id)? {
+            if let Some(local) = find_matching_local(
+                &tx,
+                remote.tmdb_id,
+                &remote.media_type,
+                &remote.imdb_id,
+                &remote.title,
+                &remote.release_year,
+            )? {
                 let remote_wins = should_remote_win(&local, &remote);
                 if remote_wins {
-                    let merged = merge_preserving_local_metadata(&local, &remote);
-                    let mut to_save = merged;
+                    let mut to_save = merge_preserving_local_metadata(&local, &remote);
+                    to_save.id = local.id;
                     upsert_entry_inner(&tx, &mut to_save)?;
                     summary.updated += 1;
                 } else {
-                    // Keep local progress/status, but backfill any missing metadata from remote
-                    let backfilled = merge_preserving_local_metadata(&remote, &local);
+                    // Keep local progress/status, but backfill any missing metadata/extras from remote
+                    let mut backfilled = merge_preserving_local_metadata(&remote, &local);
+                    backfilled.id = local.id;
                     if backfilled != local {
-                        let mut to_save = backfilled;
-                        upsert_entry_inner(&tx, &mut to_save)?;
+                        upsert_entry_inner(&tx, &mut backfilled)?;
                         summary.updated += 1;
                     } else {
                         summary.unchanged += 1;
                     }
                 }
             } else {
-                // Prevent UNIQUE(tmdb_id, media_type) collisions when Desktop exports tmdb_id == 0
-                // or colliding negative IDs for distinct titles.
-                if remote.tmdb_id == 0 {
-                    let mut helper = remote.to_media_item();
-                    helper.ensure_stable_id();
-                    remote.tmdb_id = helper.tmdb_id;
-                } else if remote.tmdb_id < 0
-                    && get_entry_inner(&tx, remote.tmdb_id, &remote.media_type)?.is_some()
-                {
-                    let mut helper = remote.to_media_item();
-                    helper.tmdb_id = 0;
-                    helper.ensure_stable_id();
-                    remote.tmdb_id = helper.tmdb_id;
-                }
+                // Keep tmdb_id as-is (including 0 and synthetic IDs >= 100M); partial unique indexes
+                // safely allow distinct imdb_id or keyless title+year entries to coexist.
+                remote.id = 0;
                 if remote.date_added.trim().is_empty() {
                     remote.date_added = now_timestamp();
                 }
@@ -489,8 +648,47 @@ impl Database {
             }
         }
 
+        let after_count = count_library_rows(&tx)?;
         tx.commit()?;
-        Ok(summary)
+
+        let net_delta = after_count as i64 - before_count as i64;
+        log::info!(
+            "[DriveSync] Merge complete: remote_count={} remote_deleted={} before_count={} after_count={} net_delta={:+} inserted={} updated={} deleted={} unchanged={} blocked_by_tombstone={}",
+            remote_count,
+            remote_deleted_count,
+            before_count,
+            after_count,
+            net_delta,
+            summary.inserted,
+            summary.updated,
+            summary.deleted,
+            summary.unchanged,
+            blocked_by_tombstone
+        );
+
+        let valid_tombstone_deletes = summary.deleted + blocked_by_tombstone;
+        Ok(SyncMergeReport {
+            summary,
+            before_count,
+            after_count,
+            remote_count,
+            remote_deleted_count,
+            valid_tombstone_deletes,
+        })
+    }
+
+    /// Return raw JSON payloads for all cached Discover feeds (`cache_key LIKE 'discover:%'`).
+    pub fn list_discover_cache_payloads(&self) -> Result<Vec<String>, DbError> {
+        let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        let mut stmt = conn.prepare(
+            "SELECT payload_json FROM discover_cache WHERE cache_key LIKE 'discover:%'",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut payloads = Vec::new();
+        for row in rows {
+            payloads.push(row?);
+        }
+        Ok(payloads)
     }
 
     /// Retrieve cached JSON from `discover_cache` if younger than `max_age_secs`.
@@ -583,18 +781,149 @@ impl Database {
     }
 }
 
+/// Safety guard preventing a partial local library from shrinking a larger Drive file.
+pub fn check_shrink_guard(
+    remote_count: usize,
+    after_count: usize,
+    valid_tombstone_deletes: usize,
+) -> Result<(), String> {
+    if remote_count > 10 {
+        let min_allowed = remote_count.saturating_sub(valid_tombstone_deletes);
+        if after_count < min_allowed {
+            return Err(format!(
+                "Shrink protection aborted Drive upload: remote had {remote_count} items, local has {after_count} after {valid_tombstone_deletes} valid deletion(s)."
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn migrate_library_table_if_needed(conn: &mut Connection) -> Result<(), DbError> {
+    let table_sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'library'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(ddl) = table_sql else {
+        return Ok(());
+    };
+
+    let normalized_ddl: String = ddl
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let has_blanket_unique = normalized_ddl.contains("unique(tmdb_id,media_type)");
+
+    let mut has_extra_col = false;
+    {
+        let mut stmt = conn.prepare("PRAGMA table_info(library)")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let name: String = row.get(1)?;
+            if name.eq_ignore_ascii_case("extra_json") {
+                has_extra_col = true;
+                break;
+            }
+        }
+    }
+
+    if has_blanket_unique {
+        log::info!("[DB] Rebuilding legacy library table without UNIQUE(tmdb_id, media_type)");
+        conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE library_new (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tmdb_id INTEGER NOT NULL DEFAULT 0,
+                media_type TEXT NOT NULL,
+                is_anime INTEGER NOT NULL DEFAULT 0,
+                title TEXT NOT NULL,
+                original_title TEXT NOT NULL DEFAULT '',
+                tagline TEXT NOT NULL DEFAULT '',
+                overview TEXT NOT NULL DEFAULT '',
+                release_year TEXT NOT NULL DEFAULT '',
+                poster_path TEXT NOT NULL DEFAULT '',
+                backdrop_path TEXT NOT NULL DEFAULT '',
+                tmdb_rating REAL NOT NULL DEFAULT 0.0,
+                imdb_id TEXT NOT NULL DEFAULT '',
+                imdb_rating REAL NOT NULL DEFAULT 0.0,
+                genres TEXT NOT NULL DEFAULT '[]',
+                runtime INTEGER NOT NULL DEFAULT 0,
+                total_seasons INTEGER NOT NULL DEFAULT 0,
+                total_episodes INTEGER NOT NULL DEFAULT 0,
+                season_episode_counts TEXT NOT NULL DEFAULT '[]',
+                season_episode_runtimes TEXT NOT NULL DEFAULT '[]',
+                status TEXT NOT NULL DEFAULT 'Watch Later',
+                personal_rating INTEGER NOT NULL DEFAULT 0,
+                personal_notes TEXT NOT NULL DEFAULT '',
+                current_season INTEGER NOT NULL DEFAULT 1,
+                current_episode INTEGER NOT NULL DEFAULT 0,
+                paused_at_seconds INTEGER NOT NULL DEFAULT 0,
+                date_added TEXT NOT NULL,
+                date_updated TEXT NOT NULL,
+                extra_json TEXT NOT NULL DEFAULT '{}'
+            );",
+        )?;
+        let extra_expr = if has_extra_col { "COALESCE(extra_json, '{}')" } else { "'{}'" };
+        tx.execute(
+            &format!(
+                "INSERT INTO library_new (
+                    id, tmdb_id, media_type, is_anime, title, original_title, tagline, overview,
+                    release_year, poster_path, backdrop_path, tmdb_rating, imdb_id, imdb_rating,
+                    genres, runtime, total_seasons, total_episodes, season_episode_counts,
+                    season_episode_runtimes, status, personal_rating, personal_notes,
+                    current_season, current_episode, paused_at_seconds, date_added, date_updated,
+                    extra_json
+                ) SELECT
+                    id, tmdb_id, media_type, is_anime, title, original_title, tagline, overview,
+                    release_year, poster_path, backdrop_path, tmdb_rating, imdb_id, imdb_rating,
+                    genres, runtime, total_seasons, total_episodes, season_episode_counts,
+                    season_episode_runtimes, status, personal_rating, personal_notes,
+                    current_season, current_episode, paused_at_seconds, date_added, date_updated,
+                    {extra_expr}
+                 FROM library"
+            ),
+            [],
+        )?;
+        tx.execute_batch(
+            "DROP TABLE library;
+             ALTER TABLE library_new RENAME TO library;",
+        )?;
+        tx.commit()?;
+        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+    } else if !has_extra_col {
+        conn.execute(
+            "ALTER TABLE library ADD COLUMN extra_json TEXT NOT NULL DEFAULT '{}'",
+            [],
+        )?;
+    }
+
+    Ok(())
+}
+
+fn count_library_rows(conn: &Connection) -> Result<usize, DbError> {
+    let count: i64 = conn.query_row("SELECT COUNT(*) FROM library", [], |r| r.get(0))?;
+    Ok(count.max(0) as usize)
+}
+
 const SELECT_LIBRARY_COLUMNS: &str = "SELECT
     id, tmdb_id, media_type, is_anime, title, original_title, tagline, overview,
     release_year, poster_path, backdrop_path, tmdb_rating, imdb_id, imdb_rating,
     genres, runtime, total_seasons, total_episodes, season_episode_counts,
     season_episode_runtimes, status, personal_rating, personal_notes,
-    current_season, current_episode, paused_at_seconds, date_added, date_updated";
+    current_season, current_episode, paused_at_seconds, date_added, date_updated, extra_json";
 
 fn row_to_library_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<LibraryEntry> {
     let genres_json: String = row.get(14)?;
     let counts_json: String = row.get(18)?;
     let runtimes_json: String = row.get(19)?;
     let status_raw: String = row.get(20)?;
+    let extra_raw: String = row.get(28).unwrap_or_else(|_| "{}".to_string());
+    let extra: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(&extra_raw).unwrap_or_default();
 
     Ok(LibraryEntry {
         id: row.get(0)?,
@@ -625,7 +954,18 @@ fn row_to_library_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<LibraryEntr
         paused_at_seconds: row.get(25)?,
         date_added: row.get(26)?,
         date_updated: row.get(27)?,
+        extra,
     })
+}
+
+fn get_entry_by_id_inner(conn: &Connection, id: i64) -> Result<Option<LibraryEntry>, DbError> {
+    conn.query_row(
+        &format!("{SELECT_LIBRARY_COLUMNS} FROM library WHERE id = ?1 LIMIT 1"),
+        params![id],
+        row_to_library_entry,
+    )
+    .optional()
+    .map_err(DbError::from)
 }
 
 fn get_entry_inner(
@@ -633,37 +973,90 @@ fn get_entry_inner(
     tmdb_id: i64,
     media_type: &str,
 ) -> Result<Option<LibraryEntry>, DbError> {
+    if tmdb_id <= 0 {
+        return Ok(None);
+    }
+    let mt = normalize_media_type(media_type);
     conn.query_row(
-        &format!("{SELECT_LIBRARY_COLUMNS} FROM library WHERE tmdb_id = ?1 AND media_type = ?2"),
-        params![tmdb_id, media_type],
+        &format!("{SELECT_LIBRARY_COLUMNS} FROM library WHERE tmdb_id = ?1 AND LOWER(TRIM(media_type)) = ?2 LIMIT 1"),
+        params![tmdb_id, mt],
         row_to_library_entry,
     )
     .optional()
     .map_err(DbError::from)
 }
 
+/// Canonical cross-platform matcher:
+/// 1. Non-empty trimmed lowercase `imdb_id` (preferring matching `media_type` to avoid movie/tv collisions).
+/// 2. Real positive `tmdb_id` (`> 0 && < 100_000_000`) + normalized `media_type`.
+/// 3. Normalized `(media_type, trim(lower(title)), trim(release_year))` fallback when keyless/synthetic.
 fn find_matching_local(
     conn: &Connection,
     tmdb_id: i64,
     media_type: &str,
     imdb_id: &str,
+    title: &str,
+    release_year: &str,
 ) -> Result<Option<LibraryEntry>, DbError> {
-    if tmdb_id > 0
-        && !media_type.trim().is_empty()
-        && let Some(e) = get_entry_inner(conn, tmdb_id, media_type)?
+    let norm_imdb = imdb_id.trim().to_ascii_lowercase();
+    let norm_mt = normalize_media_type(media_type);
+
+    if !norm_imdb.is_empty() {
+        if let Some(e) = conn
+            .query_row(
+                &format!(
+                    "{SELECT_LIBRARY_COLUMNS} FROM library
+                     WHERE LOWER(TRIM(imdb_id)) = ?1 AND LOWER(TRIM(media_type)) = ?2
+                     LIMIT 1"
+                ),
+                params![norm_imdb, norm_mt],
+                row_to_library_entry,
+            )
+            .optional()?
+        {
+            return Ok(Some(e));
+        }
+        if let Some(e) = conn
+            .query_row(
+                &format!(
+                    "{SELECT_LIBRARY_COLUMNS} FROM library
+                     WHERE LOWER(TRIM(imdb_id)) = ?1
+                     LIMIT 1"
+                ),
+                params![norm_imdb],
+                row_to_library_entry,
+            )
+            .optional()?
+        {
+            return Ok(Some(e));
+        }
+    }
+
+    if is_real_tmdb_id(tmdb_id)
+        && let Some(e) = get_entry_inner(conn, tmdb_id, &norm_mt)?
     {
         return Ok(Some(e));
     }
-    if !imdb_id.trim().is_empty() {
+
+    let norm_title = title.trim().to_lowercase();
+    let norm_year = release_year.trim();
+    if norm_imdb.is_empty() && !is_real_tmdb_id(tmdb_id) && !norm_title.is_empty() {
         return conn
             .query_row(
-                &format!("{SELECT_LIBRARY_COLUMNS} FROM library WHERE imdb_id = ?1 LIMIT 1"),
-                params![imdb_id.trim()],
+                &format!(
+                    "{SELECT_LIBRARY_COLUMNS} FROM library
+                     WHERE LOWER(TRIM(media_type)) = ?1
+                       AND LOWER(TRIM(title)) = ?2
+                       AND TRIM(release_year) = ?3
+                     LIMIT 1"
+                ),
+                params![norm_mt, norm_title, norm_year],
                 row_to_library_entry,
             )
             .optional()
             .map_err(DbError::from);
     }
+
     Ok(None)
 }
 
@@ -681,93 +1074,162 @@ fn list_library_inner(conn: &Connection) -> Result<Vec<LibraryEntry>, DbError> {
 
 fn upsert_entry_inner(conn: &Connection, entry: &mut LibraryEntry) -> Result<i64, DbError> {
     entry.clamp_progress();
+    let norm_mt = normalize_media_type(&entry.media_type);
+    entry.media_type = norm_mt;
+    entry.imdb_id = entry.imdb_id.trim().to_string();
+
     let genres_json = serde_json::to_string(&entry.genres)?;
     let counts_json = serde_json::to_string(&entry.season_episode_counts)?;
     let runtimes_json = serde_json::to_string(&entry.season_episode_runtimes)?;
+    let extra_json = serde_json::to_string(&entry.extra)?;
 
-    conn.execute(
-        "INSERT INTO library (
-            tmdb_id, media_type, is_anime, title, original_title, tagline, overview,
-            release_year, poster_path, backdrop_path, tmdb_rating, imdb_id, imdb_rating,
-            genres, runtime, total_seasons, total_episodes, season_episode_counts,
-            season_episode_runtimes, status, personal_rating, personal_notes,
-            current_season, current_episode, paused_at_seconds, date_added, date_updated
-        ) VALUES (
-            ?1, ?2, ?3, ?4, ?5, ?6, ?7,
-            ?8, ?9, ?10, ?11, ?12, ?13,
-            ?14, ?15, ?16, ?17, ?18,
-            ?19, ?20, ?21, ?22,
-            ?23, ?24, ?25, ?26, ?27
-        )
-        ON CONFLICT(tmdb_id, media_type) DO UPDATE SET
-            is_anime = excluded.is_anime,
-            title = excluded.title,
-            original_title = excluded.original_title,
-            tagline = excluded.tagline,
-            overview = excluded.overview,
-            release_year = excluded.release_year,
-            poster_path = excluded.poster_path,
-            backdrop_path = excluded.backdrop_path,
-            tmdb_rating = excluded.tmdb_rating,
-            imdb_id = excluded.imdb_id,
-            imdb_rating = excluded.imdb_rating,
-            genres = excluded.genres,
-            runtime = excluded.runtime,
-            total_seasons = excluded.total_seasons,
-            total_episodes = excluded.total_episodes,
-            season_episode_counts = excluded.season_episode_counts,
-            season_episode_runtimes = excluded.season_episode_runtimes,
-            status = excluded.status,
-            personal_rating = excluded.personal_rating,
-            personal_notes = excluded.personal_notes,
-            current_season = excluded.current_season,
-            current_episode = excluded.current_episode,
-            paused_at_seconds = excluded.paused_at_seconds,
-            date_updated = excluded.date_updated",
-        params![
+    let existing_id = if entry.id > 0 && get_entry_by_id_inner(conn, entry.id)?.is_some() {
+        Some(entry.id)
+    } else {
+        find_matching_local(
+            conn,
             entry.tmdb_id,
-            entry.media_type,
-            if entry.is_anime { 1 } else { 0 },
-            entry.title,
-            entry.original_title,
-            entry.tagline,
-            entry.overview,
-            entry.release_year,
-            entry.poster_path,
-            entry.backdrop_path,
-            entry.tmdb_rating,
-            entry.imdb_id,
-            entry.imdb_rating,
-            genres_json,
-            entry.runtime,
-            entry.total_seasons,
-            entry.total_episodes,
-            counts_json,
-            runtimes_json,
-            entry.status.as_str(),
-            entry.personal_rating,
-            entry.personal_notes,
-            entry.current_season,
-            entry.current_episode,
-            entry.paused_at_seconds,
-            entry.date_added,
-            entry.date_updated,
-        ],
-    )?;
+            &entry.media_type,
+            &entry.imdb_id,
+            &entry.title,
+            &entry.release_year,
+        )?
+        .map(|e| e.id)
+    };
 
+    let row_id = if let Some(id) = existing_id {
+        conn.execute(
+            "UPDATE library SET
+                tmdb_id = ?1,
+                media_type = ?2,
+                is_anime = ?3,
+                title = ?4,
+                original_title = ?5,
+                tagline = ?6,
+                overview = ?7,
+                release_year = ?8,
+                poster_path = ?9,
+                backdrop_path = ?10,
+                tmdb_rating = ?11,
+                imdb_id = ?12,
+                imdb_rating = ?13,
+                genres = ?14,
+                runtime = ?15,
+                total_seasons = ?16,
+                total_episodes = ?17,
+                season_episode_counts = ?18,
+                season_episode_runtimes = ?19,
+                status = ?20,
+                personal_rating = ?21,
+                personal_notes = ?22,
+                current_season = ?23,
+                current_episode = ?24,
+                paused_at_seconds = ?25,
+                date_updated = ?26,
+                extra_json = ?27
+            WHERE id = ?28",
+            params![
+                entry.tmdb_id,
+                entry.media_type,
+                if entry.is_anime { 1 } else { 0 },
+                entry.title,
+                entry.original_title,
+                entry.tagline,
+                entry.overview,
+                entry.release_year,
+                entry.poster_path,
+                entry.backdrop_path,
+                entry.tmdb_rating,
+                entry.imdb_id,
+                entry.imdb_rating,
+                genres_json,
+                entry.runtime,
+                entry.total_seasons,
+                entry.total_episodes,
+                counts_json,
+                runtimes_json,
+                entry.status.as_str(),
+                entry.personal_rating,
+                entry.personal_notes,
+                entry.current_season,
+                entry.current_episode,
+                entry.paused_at_seconds,
+                entry.date_updated,
+                extra_json,
+                id,
+            ],
+        )?;
+        id
+    } else {
+        conn.execute(
+            "INSERT INTO library (
+                tmdb_id, media_type, is_anime, title, original_title, tagline, overview,
+                release_year, poster_path, backdrop_path, tmdb_rating, imdb_id, imdb_rating,
+                genres, runtime, total_seasons, total_episodes, season_episode_counts,
+                season_episode_runtimes, status, personal_rating, personal_notes,
+                current_season, current_episode, paused_at_seconds, date_added, date_updated,
+                extra_json
+            ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+                ?8, ?9, ?10, ?11, ?12, ?13,
+                ?14, ?15, ?16, ?17, ?18,
+                ?19, ?20, ?21, ?22,
+                ?23, ?24, ?25, ?26, ?27,
+                ?28
+            )",
+            params![
+                entry.tmdb_id,
+                entry.media_type,
+                if entry.is_anime { 1 } else { 0 },
+                entry.title,
+                entry.original_title,
+                entry.tagline,
+                entry.overview,
+                entry.release_year,
+                entry.poster_path,
+                entry.backdrop_path,
+                entry.tmdb_rating,
+                entry.imdb_id,
+                entry.imdb_rating,
+                genres_json,
+                entry.runtime,
+                entry.total_seasons,
+                entry.total_episodes,
+                counts_json,
+                runtimes_json,
+                entry.status.as_str(),
+                entry.personal_rating,
+                entry.personal_notes,
+                entry.current_season,
+                entry.current_episode,
+                entry.paused_at_seconds,
+                entry.date_added,
+                entry.date_updated,
+                extra_json,
+            ],
+        )?;
+        conn.last_insert_rowid()
+    };
+
+    entry.id = row_id;
     let key = entry.item_key();
     conn.execute(
         "DELETE FROM library_tombstones WHERE item_key = ?1",
         params![key],
     )?;
-
-    let id: i64 = conn.query_row(
-        "SELECT id FROM library WHERE tmdb_id = ?1 AND media_type = ?2",
-        params![entry.tmdb_id, entry.media_type],
-        |r| r.get(0),
-    )?;
-    entry.id = id;
-    Ok(id)
+    if !entry.imdb_id.is_empty() {
+        conn.execute(
+            "DELETE FROM library_tombstones WHERE LOWER(TRIM(imdb_id)) = LOWER(?1)",
+            params![entry.imdb_id],
+        )?;
+    }
+    if is_real_tmdb_id(entry.tmdb_id) {
+        conn.execute(
+            "DELETE FROM library_tombstones WHERE tmdb_id = ?1 AND LOWER(TRIM(media_type)) = ?2",
+            params![entry.tmdb_id, entry.media_type],
+        )?;
+    }
+    Ok(row_id)
 }
 
 fn upsert_tombstone_inner(conn: &Connection, del: &DeletedLibraryItem) -> Result<(), DbError> {
@@ -799,41 +1261,82 @@ fn find_tombstone(
     tmdb_id: i64,
     media_type: &str,
     imdb_id: &str,
+    title: &str,
+    release_year: &str,
 ) -> Result<Option<DeletedLibraryItem>, DbError> {
-    if let Some(t) = conn
-        .query_row(
-            "SELECT item_key, imdb_id, tmdb_id, media_type, deleted_at
-             FROM library_tombstones WHERE item_key = ?1 LIMIT 1",
-            params![item_key],
-            row_to_tombstone,
-        )
-        .optional()?
-    {
-        return Ok(Some(t));
-    }
-    if tmdb_id > 0 && !media_type.is_empty()
+    if !item_key.trim().is_empty()
         && let Some(t) = conn
             .query_row(
                 "SELECT item_key, imdb_id, tmdb_id, media_type, deleted_at
-                 FROM library_tombstones WHERE tmdb_id = ?1 AND media_type = ?2 LIMIT 1",
-                params![tmdb_id, media_type],
+                 FROM library_tombstones WHERE item_key = ?1 LIMIT 1",
+                params![item_key.trim()],
                 row_to_tombstone,
             )
             .optional()?
     {
         return Ok(Some(t));
     }
-    if !imdb_id.trim().is_empty() {
+
+    let norm_imdb = imdb_id.trim().to_ascii_lowercase();
+    let norm_mt = normalize_media_type(media_type);
+
+    if !norm_imdb.is_empty() {
+        if let Some(t) = conn
+            .query_row(
+                "SELECT item_key, imdb_id, tmdb_id, media_type, deleted_at
+                 FROM library_tombstones
+                 WHERE LOWER(TRIM(imdb_id)) = ?1 AND LOWER(TRIM(media_type)) = ?2
+                 LIMIT 1",
+                params![norm_imdb, norm_mt],
+                row_to_tombstone,
+            )
+            .optional()?
+        {
+            return Ok(Some(t));
+        }
+        if let Some(t) = conn
+            .query_row(
+                "SELECT item_key, imdb_id, tmdb_id, media_type, deleted_at
+                 FROM library_tombstones
+                 WHERE LOWER(TRIM(imdb_id)) = ?1
+                 LIMIT 1",
+                params![norm_imdb],
+                row_to_tombstone,
+            )
+            .optional()?
+        {
+            return Ok(Some(t));
+        }
+    }
+
+    if is_real_tmdb_id(tmdb_id)
+        && let Some(t) = conn
+            .query_row(
+                "SELECT item_key, imdb_id, tmdb_id, media_type, deleted_at
+                 FROM library_tombstones
+                 WHERE tmdb_id = ?1 AND LOWER(TRIM(media_type)) = ?2
+                 LIMIT 1",
+                params![tmdb_id, norm_mt],
+                row_to_tombstone,
+            )
+            .optional()?
+    {
+        return Ok(Some(t));
+    }
+
+    if norm_imdb.is_empty() && !is_real_tmdb_id(tmdb_id) && !title.trim().is_empty() {
+        let title_key = compute_canonical_item_key(tmdb_id, &norm_mt, "", title, release_year);
         return conn
             .query_row(
                 "SELECT item_key, imdb_id, tmdb_id, media_type, deleted_at
-                 FROM library_tombstones WHERE imdb_id = ?1 LIMIT 1",
-                params![imdb_id.trim()],
+                 FROM library_tombstones WHERE item_key = ?1 LIMIT 1",
+                params![title_key],
                 row_to_tombstone,
             )
             .optional()
             .map_err(DbError::from);
     }
+
     Ok(None)
 }
 
@@ -967,6 +1470,9 @@ fn merge_preserving_local_metadata(
     }
     if out.date_added.trim().is_empty() {
         out.date_added = fallback.date_added.clone();
+    }
+    for (k, v) in &fallback.extra {
+        out.extra.entry(k.clone()).or_insert_with(|| v.clone());
     }
     out.clamp_progress();
     out
@@ -1360,7 +1866,9 @@ mod tests {
         assert_eq!(summary.inserted, 68);
         let stored = db.list_library().unwrap();
         assert_eq!(stored.len(), 68);
-        assert!(stored.iter().all(|e| e.tmdb_id != 0));
+        assert!(stored
+            .iter()
+            .all(|e| e.extra.get("priority").and_then(|v| v.as_str()) == Some("High")));
 
         // Re-merging the same payload must match existing entries via imdb_id and not duplicate.
         let second = db
@@ -1368,6 +1876,164 @@ mod tests {
             .unwrap();
         assert_eq!(second.inserted, 0);
         assert_eq!(db.list_library().unwrap().len(), 68);
+    }
+
+    #[test]
+    fn legacy_unique_constraint_migration_preserves_rows_and_allows_multiple_zero_tmdb() {
+        let dir = std::env::temp_dir().join("cinevault_legacy_unique_migration_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("legacy.db");
+
+        // Create legacy table WITH table-level UNIQUE(tmdb_id, media_type) and WITHOUT extra_json
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE library (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    tmdb_id INTEGER NOT NULL,
+                    media_type TEXT NOT NULL,
+                    is_anime INTEGER NOT NULL DEFAULT 0,
+                    title TEXT NOT NULL,
+                    original_title TEXT NOT NULL DEFAULT '',
+                    tagline TEXT NOT NULL DEFAULT '',
+                    overview TEXT NOT NULL DEFAULT '',
+                    release_year TEXT NOT NULL DEFAULT '',
+                    poster_path TEXT NOT NULL DEFAULT '',
+                    backdrop_path TEXT NOT NULL DEFAULT '',
+                    tmdb_rating REAL NOT NULL DEFAULT 0.0,
+                    imdb_id TEXT NOT NULL DEFAULT '',
+                    imdb_rating REAL NOT NULL DEFAULT 0.0,
+                    genres TEXT NOT NULL DEFAULT '[]',
+                    runtime INTEGER NOT NULL DEFAULT 0,
+                    total_seasons INTEGER NOT NULL DEFAULT 0,
+                    total_episodes INTEGER NOT NULL DEFAULT 0,
+                    season_episode_counts TEXT NOT NULL DEFAULT '[]',
+                    season_episode_runtimes TEXT NOT NULL DEFAULT '[]',
+                    status TEXT NOT NULL DEFAULT 'Watch Later',
+                    personal_rating INTEGER NOT NULL DEFAULT 0,
+                    personal_notes TEXT NOT NULL DEFAULT '',
+                    current_season INTEGER NOT NULL DEFAULT 1,
+                    current_episode INTEGER NOT NULL DEFAULT 0,
+                    paused_at_seconds INTEGER NOT NULL DEFAULT 0,
+                    date_added TEXT NOT NULL,
+                    date_updated TEXT NOT NULL,
+                    UNIQUE(tmdb_id, media_type)
+                );
+                INSERT INTO library (tmdb_id, media_type, title, imdb_id, date_added, date_updated)
+                VALUES (0, 'movie', 'Existing Zero ID', 'tt0000001', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');",
+            )
+            .unwrap();
+        }
+
+        let db = Database::open(&db_path).unwrap();
+        assert_eq!(db.list_library().unwrap().len(), 1);
+
+        let mut second = LibraryEntry {
+            tmdb_id: 0,
+            media_type: "movie".into(),
+            title: "Second Zero ID".into(),
+            imdb_id: "tt0000002".into(),
+            date_added: "2026-01-02T00:00:00Z".into(),
+            date_updated: "2026-01-02T00:00:00Z".into(),
+            ..Default::default()
+        };
+        db.upsert_library_entry(&mut second).unwrap();
+        assert_eq!(db.list_library().unwrap().len(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keyless_zero_tmdb_entries_coexist_and_delete_independently() {
+        let db = Database::open_in_memory().unwrap();
+        let payload = serde_json::json!({
+            "app": "CineVault",
+            "version": 2,
+            "items": [
+                {
+                    "tmdb_id": 0,
+                    "media_type": "movie",
+                    "imdb_id": "",
+                    "title": "Indie Film Alpha",
+                    "release_year": "2021",
+                    "status": "Watch Later",
+                    "date_added": "2026-01-01T00:00:00Z",
+                    "date_updated": "2026-01-01T00:00:00Z"
+                },
+                {
+                    "tmdb_id": 0,
+                    "media_type": "movie",
+                    "imdb_id": "",
+                    "title": "Indie Film Beta",
+                    "release_year": "2022",
+                    "status": "Watching",
+                    "date_added": "2026-01-02T00:00:00Z",
+                    "date_updated": "2026-01-02T00:00:00Z"
+                }
+            ]
+        });
+
+        let report = db
+            .merge_remote_sync_detailed(&serde_json::to_string(&payload).unwrap())
+            .unwrap();
+        assert_eq!(report.summary.inserted, 2);
+        assert_eq!(report.after_count, 2);
+
+        let entries = db.list_library().unwrap();
+        assert_eq!(entries.len(), 2);
+        let alpha = entries.iter().find(|e| e.title == "Indie Film Alpha").unwrap();
+        assert!(
+            db.remove_library_entry_by_identity(
+                alpha.id,
+                alpha.tmdb_id,
+                &alpha.media_type,
+                &alpha.imdb_id,
+                &alpha.title,
+                &alpha.release_year,
+            )
+            .unwrap()
+        );
+        let remaining = db.list_library().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].title, "Indie Film Beta");
+    }
+
+    #[test]
+    fn unknown_desktop_fields_survive_deserialize_merge_and_export_v2() {
+        let db = Database::open_in_memory().unwrap();
+        let raw = r#"{
+            "app": "CineVault",
+            "version": 2,
+            "items": [{
+                "tmdb_id": 0,
+                "media_type": "movie",
+                "imdb_id": "tt1234567",
+                "title": "Priority Test Film",
+                "status": "Watch Later",
+                "priority": "High",
+                "watch_priority": 2,
+                "custom_future_flag": true,
+                "date_added": "2026-10-01T00:00:00Z",
+                "date_updated": "2026-10-02T00:00:00Z"
+            }]
+        }"#;
+        db.merge_remote_sync(raw).unwrap();
+
+        let exported = db.export_v2_json_string().unwrap();
+        let val: serde_json::Value = serde_json::from_str(&exported).unwrap();
+        let first = &val["items"][0];
+        assert_eq!(first["priority"], "High");
+        assert_eq!(first["watch_priority"], 2);
+        assert_eq!(first["custom_future_flag"], true);
+    }
+
+    #[test]
+    fn shrink_guard_blocks_unexplained_drive_shrinkage() {
+        assert!(check_shrink_guard(68, 7, 0).is_err());
+        assert!(check_shrink_guard(68, 66, 2).is_ok());
+        assert!(check_shrink_guard(68, 68, 0).is_ok());
+        assert!(check_shrink_guard(5, 2, 0).is_ok());
     }
 
     fn format_timestamp_offset(days: i64) -> String {

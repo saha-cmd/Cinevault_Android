@@ -310,6 +310,10 @@ pub fn render_trending_list_view(
         .iter()
         .filter(|item| !status_index.is_completed(item.tmdb_id, &item.media_type, &item.imdb_id))
         .filter(|item| {
+            !discover.exclude_anime_in_discover
+                || (!item.is_anime && item.category() != MediaCategory::Anime)
+        })
+        .filter(|item| {
             if q_lower.is_empty() {
                 true
             } else {

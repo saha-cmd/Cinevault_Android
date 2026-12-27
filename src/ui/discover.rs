@@ -1,39 +1,73 @@
-use egui::{Color32, CornerRadius, Pos2, Rect, Sense, Stroke, Vec2, epaint};
+use egui::{Color32, CornerRadius, Pos2, Rect, Sense, Stroke, Vec2};
 
 use crate::db::LibraryStatusIndex;
 use crate::image_cache::ImageCache;
 use crate::models::{
-    AppEvent, LibraryEntry, MediaCategory, MediaGenre, MediaItem, SimilarGenreSet,
-    format_duration_seconds,
+    AppEvent, LibraryEntry, MediaCategory, MediaGenre, MediaItem, format_duration_seconds,
 };
 use crate::ui::poster_card;
 use crate::ui::theme;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum BecauseWatchingBucket {
-    #[default]
-    All,
-    Movies,
-    WebSeries,
-    Anime,
+#[derive(Debug, Clone, Default)]
+pub struct BecauseWatchingShelfState {
+    pub category: MediaCategory,          // Movie, WebSeries, or Anime (never All)
+    pub group_key: String,                // Stable key from category + ordered seed keys + genres
+    pub heading_titles: String,           // e.g. "Dune: Part Two" or "X & Y" or "X, Y & Z"
+    pub primary_genres: Vec<MediaGenre>,  // Deduplicated genres across seeds in this group
+    pub items: Vec<MediaItem>,            // Combined, interleaved, deduplicated recs
+    pub is_loading: bool,
 }
 
-impl BecauseWatchingBucket {
-    pub const ALL: [BecauseWatchingBucket; 4] = [
-        BecauseWatchingBucket::All,
-        BecauseWatchingBucket::Movies,
-        BecauseWatchingBucket::WebSeries,
-        BecauseWatchingBucket::Anime,
-    ];
+/// Map an active Watching entry to its shelf category (`Movie`, `WebSeries`, or `Anime`).
+pub fn watching_shelf_category(entry: &LibraryEntry) -> MediaCategory {
+    if entry.is_anime || entry.category() == MediaCategory::Anime {
+        MediaCategory::Anime
+    } else if entry.media_type.eq_ignore_ascii_case("tv") {
+        MediaCategory::WebSeries
+    } else {
+        MediaCategory::Movie
+    }
+}
 
-    pub fn label(self) -> &'static str {
-        match self {
-            BecauseWatchingBucket::All => "All",
-            BecauseWatchingBucket::Movies => "Movies",
-            BecauseWatchingBucket::WebSeries => "Web Series",
-            BecauseWatchingBucket::Anime => "Anime",
+/// Format ordered Watching titles with case-insensitive deduplication:
+/// 0 -> "", 1 -> "A", 2 -> "A & B", 3+ -> "A, B & C".
+pub fn format_watching_titles(titles: &[String]) -> String {
+    let mut unique: Vec<&str> = Vec::new();
+    for t in titles {
+        let trimmed = t.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !unique.iter().any(|u| u.eq_ignore_ascii_case(trimmed)) {
+            unique.push(trimmed);
         }
     }
+    match unique.len() {
+        0 => String::new(),
+        1 => unique[0].to_string(),
+        2 => format!("{} & {}", unique[0], unique[1]),
+        n => {
+            let head = unique[..n - 1].join(", ");
+            format!("{head} & {}", unique[n - 1])
+        }
+    }
+}
+
+/// Group `continue_watching` entries (ordered `date_updated DESC`) into ordered
+/// `(MediaCategory, Vec<LibraryEntry>)` shelves preserving order of first appearance.
+pub fn group_continue_watching_entries(
+    entries: &[LibraryEntry],
+) -> Vec<(MediaCategory, Vec<LibraryEntry>)> {
+    let mut groups: Vec<(MediaCategory, Vec<LibraryEntry>)> = Vec::new();
+    for entry in entries {
+        let cat = watching_shelf_category(entry);
+        if let Some((_, list)) = groups.iter_mut().find(|(c, _)| *c == cat) {
+            list.push(entry.clone());
+        } else {
+            groups.push((cat, vec![entry.clone()]));
+        }
+    }
+    groups
 }
 
 pub struct DiscoverState {
@@ -46,12 +80,8 @@ pub struct DiscoverState {
     pub hero_index: usize,
     pub hero_drag_accum: f32,
     pub last_auto_fetch_len: usize,
-    pub because_watching_seed_title: String,
-    pub because_watching_seed_key: String,
-    pub because_watching_genre: Option<MediaGenre>,
-    pub because_watching_set: SimilarGenreSet,
-    pub because_watching_bucket: BecauseWatchingBucket,
-    pub because_watching_loading: bool,
+    pub because_watching_shelves: Vec<BecauseWatchingShelfState>,
+    pub exclude_anime_in_discover: bool,
     pub show_filter_rows: bool,
 }
 
@@ -67,12 +97,8 @@ impl Default for DiscoverState {
             hero_index: 0,
             hero_drag_accum: 0.0,
             last_auto_fetch_len: usize::MAX,
-            because_watching_seed_title: String::new(),
-            because_watching_seed_key: String::new(),
-            because_watching_genre: None,
-            because_watching_set: SimilarGenreSet::default(),
-            because_watching_bucket: BecauseWatchingBucket::All,
-            because_watching_loading: false,
+            because_watching_shelves: Vec::new(),
+            exclude_anime_in_discover: false,
             show_filter_rows: true,
         }
     }
@@ -84,7 +110,10 @@ pub enum DiscoverAction {
     Retry,
     LoadNextPage,
     OpenTrendingList,
-    OpenGenreDiscover(MediaGenre),
+    OpenGenreDiscover {
+        category: MediaCategory,
+        genre: MediaGenre,
+    },
     OpenDetails(MediaItem),
     OpenStatusSheet(MediaItem),
     QuickAddWatchLater(MediaItem),
@@ -104,12 +133,16 @@ pub fn render_discover_view(
     let mut action: Option<DiscoverAction> = None;
 
     if state.show_filter_rows {
-        // Secondary Genre Chips (~24dp sleek compact capsule chips, translucent active state)
+        // Generous top clearance beneath top header divider (~14dp total with CentralPanel top margin)
+        ui.add_space(4.0);
+
+        // Spacious horizontal scrolling genre capsule chips (~36dp height, radius 18)
         egui::ScrollArea::horizontal()
             .id_salt("discover_genre_chips")
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.spacing_mut().item_spacing.x = 10.0;
                     for genre in MediaGenre::ALL {
                         let active = state.selected_genre == genre;
                         if paint_genre_chip(ui, genre.label(), active).clicked() && !active {
@@ -124,14 +157,18 @@ pub fn render_discover_view(
                 });
             });
 
-        ui.add_space(9.0);
+        ui.add_space(18.0);
     }
 
-    // Filter out Completed items
+    // Filter out Completed items (and anime when scoped from non-anime "See All ->")
     let visible_items: Vec<MediaItem> = state
         .items
         .iter()
         .filter(|item| !status_index.is_completed(item.tmdb_id, &item.media_type, &item.imdb_id))
+        .filter(|item| {
+            !state.exclude_anime_in_discover
+                || (!item.is_anime && item.category() != MediaCategory::Anime)
+        })
         .cloned()
         .collect();
 
@@ -168,10 +205,172 @@ pub fn render_discover_view(
         ) {
             action = Some(hero_act);
         }
-        ui.add_space(12.0);
+        ui.add_space(theme::SECTION_SPACING);
     }
 
-    // 4. "Trending & Popular" Section Header + "See All ->" Link
+    // 3. Continue Watching Shelf (directly below Hero Spotlight when non-empty)
+    if !continue_watching.is_empty() {
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new("Continue Watching")
+                    .color(theme::TEXT_PRIMARY)
+                    .strong()
+                    .size(16.0),
+            );
+            ui.label(
+                egui::RichText::new(format!("({})", continue_watching.len()))
+                    .color(theme::PRIMARY)
+                    .strong()
+                    .size(13.5),
+            );
+        });
+        ui.add_space(10.0);
+
+        egui::ScrollArea::horizontal()
+            .id_salt("continue_watching_shelf")
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    for entry in continue_watching {
+                        if let Some(cw_act) = render_continue_watching_card(
+                            ui,
+                            entry,
+                            image_cache,
+                            rt,
+                            client,
+                            tx,
+                        ) {
+                            action = Some(cw_act);
+                        }
+                    }
+                });
+            });
+        ui.add_space(theme::SECTION_SPACING);
+    }
+
+    // 4. "Because You're Watching" Category-Grouped Recommendation Shelves (Movie / WebSeries / Anime)
+    for shelf in &state.because_watching_shelves {
+        let target_is_anime = shelf.category == MediaCategory::Anime;
+        let primary_genre = shelf
+            .primary_genres
+            .first()
+            .copied()
+            .unwrap_or(MediaGenre::All);
+
+        ui.horizontal(|ui| {
+            let spinner_reserve = if shelf.is_loading { 20.0 } else { 0.0 };
+            let right_reserve = 78.0 + spinner_reserve;
+            let left_w = (ui.available_width() - right_reserve).max(120.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(left_w, 0.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_max_width(left_w);
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.label(
+                        egui::RichText::new("Because You're Watching")
+                            .color(theme::TEXT_MUTED)
+                            .size(11.0),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&shelf.heading_titles)
+                                .color(theme::TEXT_PRIMARY)
+                                .strong()
+                                .size(17.0),
+                        )
+                        .wrap(),
+                    );
+                },
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if paint_see_all_link(ui).clicked() {
+                    action = Some(DiscoverAction::OpenGenreDiscover {
+                        category: shelf.category,
+                        genre: primary_genre,
+                    });
+                }
+                if shelf.is_loading {
+                    ui.add_space(4.0);
+                    ui.add(egui::Spinner::new().size(13.0));
+                }
+            });
+        });
+
+        ui.add_space(10.0);
+
+        let filtered_items: Vec<&MediaItem> = shelf
+            .items
+            .iter()
+            .filter(|i| {
+                let item_is_anime = i.is_anime || i.category() == MediaCategory::Anime;
+                item_is_anime == target_is_anime
+                    && !status_index.is_completed(i.tmdb_id, &i.media_type, &i.imdb_id)
+            })
+            .collect();
+
+        if filtered_items.is_empty() && shelf.is_loading {
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new().size(13.0));
+                ui.label(
+                    egui::RichText::new(if target_is_anime {
+                        "Finding anime recommendations..."
+                    } else {
+                        "Finding recommendations..."
+                    })
+                    .color(theme::TEXT_MUTED)
+                    .size(12.0),
+                );
+            });
+        } else if filtered_items.is_empty() {
+            ui.label(
+                egui::RichText::new(if target_is_anime {
+                    "No anime recommendations found right now."
+                } else {
+                    "No recommendations found right now."
+                })
+                .color(theme::TEXT_MUTED)
+                .size(12.0),
+            );
+        } else {
+            // Taller, expanded 2:3 vertical portrait poster cards (118dp x 177dp)
+            let gap = 12.0;
+            let card_w = 118.0;
+
+            egui::ScrollArea::horizontal()
+                .id_salt(("because_watching_shelf", format!("{:?}", shelf.category)))
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                .show(ui, |ui| {
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        for item in filtered_items {
+                            let lib_status = status_index.status_for(
+                                item.tmdb_id,
+                                &item.media_type,
+                                &item.imdb_id,
+                            );
+                            if let Some(clicked_item) = poster_card::render_shelf_poster_card(
+                                ui,
+                                item,
+                                card_w,
+                                lib_status,
+                                None,
+                                image_cache,
+                                rt,
+                                client,
+                                tx,
+                            ) {
+                                action = Some(DiscoverAction::OpenDetails(clicked_item));
+                            }
+                        }
+                    });
+                });
+        }
+        ui.add_space(theme::SECTION_SPACING);
+    }
+
+    // 5. "Trending & Popular" Section Header + "See All ->" Link
     ui.horizontal(|ui| {
         ui.label(
             egui::RichText::new("Trending & Popular")
@@ -189,7 +388,7 @@ pub fn render_discover_view(
             }
         });
     });
-    ui.add_space(6.0);
+    ui.add_space(10.0);
 
     if let Some(err) = &state.error_message
         && !visible_items.is_empty()
@@ -296,21 +495,28 @@ pub fn render_discover_view(
                 });
             });
     } else {
-        // Horizontal scrolling shelf: ~3 full cards + ~25% peek of the 4th card in portrait
-        let avail_w = ui.available_width();
-        let gap = 10.0;
-        let card_w = ((avail_w - 3.0 * gap) / 3.25).clamp(96.0, 140.0);
+        // Matching taller 2:3 vertical portrait poster cards (118dp x 177dp)
+        let gap = 12.0;
+        let card_w = 118.0;
 
         egui::ScrollArea::horizontal()
             .id_salt("trending_popular_shelf")
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
             .show(ui, |ui| {
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = gap;
                     for item in visible_items.iter().take(20) {
+                        let lib_status = status_index.status_for(
+                            item.tmdb_id,
+                            &item.media_type,
+                            &item.imdb_id,
+                        );
                         if let Some(clicked_item) = poster_card::render_shelf_poster_card(
                             ui,
                             item,
                             card_w,
+                            lib_status,
+                            None,
                             image_cache,
                             rt,
                             client,
@@ -323,174 +529,24 @@ pub fn render_discover_view(
             });
     }
 
-    // 5. Continue Watching Shelf (neatly below Trending & Popular when scrolling down)
-    if !continue_watching.is_empty() {
-        ui.add_space(14.0);
-        ui.horizontal(|ui| {
-            ui.label(
-                egui::RichText::new("Continue Watching")
-                    .color(theme::TEXT_PRIMARY)
-                    .strong()
-                    .size(15.5),
-            );
-            ui.label(
-                egui::RichText::new(format!("({})", continue_watching.len()))
-                    .color(theme::PRIMARY)
-                    .strong()
-                    .size(13.0),
-            );
-        });
-        ui.add_space(6.0);
-
-        egui::ScrollArea::horizontal()
-            .id_salt("continue_watching_shelf")
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
-                    for entry in continue_watching {
-                        if let Some(cw_act) = render_continue_watching_card(
-                            ui,
-                            entry,
-                            image_cache,
-                            rt,
-                            client,
-                            tx,
-                        ) {
-                            action = Some(cw_act);
-                        }
-                    }
-                });
-            });
-    }
-
-    // 6. "Because You're Watching {Title} ({Genre})" Curated Genre Shelf
-    if let Some(bw_genre) = state.because_watching_genre {
-        ui.add_space(14.0);
-        ui.horizontal(|ui| {
-            let heading = format!(
-                "Because You're Watching {} ({})",
-                state.because_watching_seed_title,
-                bw_genre.label()
-            );
-            let title_max_w = (ui.available_width() - 80.0).max(140.0);
-            ui.allocate_ui(Vec2::new(title_max_w, 24.0), |ui| {
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(heading)
-                                .color(theme::TEXT_PRIMARY)
-                                .strong()
-                                .size(15.5),
-                        )
-                        .truncate(),
-                    );
-                    if state.because_watching_loading {
-                        ui.spinner();
-                    }
-                });
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if paint_see_all_link(ui).clicked() {
-                    action = Some(DiscoverAction::OpenGenreDiscover(bw_genre));
-                }
-            });
-        });
-
-        ui.add_space(4.0);
-
-        // Compact filter chips: All, Movies, Web Series, Anime
-        egui::ScrollArea::horizontal()
-            .id_salt("because_watching_filter_chips")
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    for bucket in BecauseWatchingBucket::ALL {
-                        let active = state.because_watching_bucket == bucket;
-                        if paint_genre_chip(ui, bucket.label(), active).clicked() {
-                            state.because_watching_bucket = bucket;
-                        }
-                    }
-                });
-            });
-
-        ui.add_space(6.0);
-
-        let bucket_items: &[MediaItem] = match state.because_watching_bucket {
-            BecauseWatchingBucket::All => &state.because_watching_set.all,
-            BecauseWatchingBucket::Movies => &state.because_watching_set.movies,
-            BecauseWatchingBucket::WebSeries => &state.because_watching_set.web_series,
-            BecauseWatchingBucket::Anime => &state.because_watching_set.anime,
-        };
-        let filtered_bucket: Vec<&MediaItem> = bucket_items
-            .iter()
-            .filter(|i| !status_index.is_completed(i.tmdb_id, &i.media_type, &i.imdb_id))
-            .collect();
-
-        if filtered_bucket.is_empty() && state.because_watching_loading {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(
-                    egui::RichText::new(format!("Finding {} titles...", bw_genre.label()))
-                        .color(theme::TEXT_MUTED)
-                        .size(12.0),
-                );
-            });
-        } else if filtered_bucket.is_empty() {
-            ui.label(
-                egui::RichText::new(format!(
-                    "No {} recommendations found in {} right now.",
-                    state.because_watching_bucket.label(),
-                    bw_genre.label()
-                ))
-                .color(theme::TEXT_MUTED)
-                .size(12.0),
-            );
-        } else {
-            let avail_w = ui.available_width();
-            let gap = 10.0;
-            let card_w = ((avail_w - 3.0 * gap) / 3.25).clamp(96.0, 140.0);
-
-            egui::ScrollArea::horizontal()
-                .id_salt("because_watching_shelf")
-                .show(ui, |ui| {
-                    ui.horizontal_top(|ui| {
-                        ui.spacing_mut().item_spacing.x = gap;
-                        for item in filtered_bucket {
-                            if let Some(clicked_item) = poster_card::render_shelf_poster_card(
-                                ui,
-                                item,
-                                card_w,
-                                image_cache,
-                                rt,
-                                client,
-                                tx,
-                            ) {
-                                action = Some(DiscoverAction::OpenDetails(clicked_item));
-                            }
-                        }
-                    });
-                });
-        }
-    }
-
-    ui.add_space(8.0);
+    ui.add_space(theme::SECTION_SPACING * 0.5);
     action
 }
 
 fn paint_genre_chip(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
-    let font = egui::FontId::proportional(11.0);
+    let font = egui::FontId::proportional(12.5);
     let fg = if active {
         theme::PRIMARY
     } else {
         theme::TEXT_MUTED
     };
     let galley = ui.painter().layout_no_wrap(label.to_string(), font, fg);
-    let width = (galley.size().x + 20.0).max(42.0);
-    let height = 24.0;
+    let width = (galley.size().x + 28.0).max(52.0);
+    let height = theme::CHIP_HEIGHT;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
 
     let painter = ui.painter();
-    let rounding = CornerRadius::same(255);
+    let rounding = CornerRadius::same(18);
     if active {
         painter.rect_filled(rect, rounding, theme::GOLD_GLOW_SOFT);
         painter.rect_stroke(
@@ -501,9 +557,9 @@ fn paint_genre_chip(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Respo
         );
     } else {
         let bg = if resp.hovered() {
-            theme::BG_CARD
+            theme::BG_CARD_HOVER
         } else {
-            theme::BG_CHIP_INACTIVE
+            theme::BG_CARD
         };
         painter.rect_filled(rect, rounding, bg);
         painter.rect_stroke(
@@ -549,6 +605,36 @@ fn paint_see_all_link(ui: &mut egui::Ui) -> egui::Response {
     resp
 }
 
+const HERO_PAD_X: f32 = 14.0;
+const HERO_PAD_TOP: f32 = 10.0;
+const HERO_ROW1_H: f32 = 18.0;
+const HERO_GAP_1_2: f32 = 4.0;
+const HERO_GAP_2_3: f32 = 8.0;
+const HERO_PAD_BOTTOM: f32 = 12.0;
+const HERO_BTN_DIAMETER: f32 = 36.0;
+const HERO_CROP_Y_BIAS: f32 = 0.15;
+
+/// Strictly fixed landscape hero image height across ALL titles (never shifts between slides).
+pub(crate) fn hero_fixed_image_height(avail_w: f32) -> f32 {
+    (avail_w / 1.85).round().clamp(190.0, 210.0)
+}
+
+/// Compute strictly fixed `(img_h, footer_h)` for the Option B minimal landscape hero card.
+pub(crate) fn hero_panel_heights(avail_w: f32, title_line_h: f32, btn_diameter: f32) -> (f32, f32) {
+    let img_h = hero_fixed_image_height(avail_w);
+    let row2_h = title_line_h.ceil().max(20.0);
+    let controls_h = btn_diameter.max(36.0);
+    let footer_h = (HERO_PAD_TOP
+        + HERO_ROW1_H
+        + HERO_GAP_1_2
+        + row2_h
+        + HERO_GAP_2_3
+        + controls_h
+        + HERO_PAD_BOTTOM)
+        .ceil();
+    (img_h, footer_h)
+}
+
 fn render_hero_spotlight(
     ui: &mut egui::Ui,
     item: &MediaItem,
@@ -562,17 +648,43 @@ fn render_hero_spotlight(
     tx: &tokio::sync::mpsc::UnboundedSender<AppEvent>,
 ) -> Option<DiscoverAction> {
     let mut action = None;
+    let mut consumed_click = false;
     let avail_w = ui.available_width();
-    let hero_h = if avail_w < 600.0 {
-        (avail_w * 0.68).clamp(248.0, 282.0)
-    } else {
-        310.0
+    let radius: u8 = 14;
+    let card_rounding = CornerRadius::same(radius);
+    let img_rounding = CornerRadius {
+        nw: radius,
+        ne: radius,
+        sw: 0,
+        se: 0,
+    };
+    let footer_rounding = CornerRadius {
+        nw: 0,
+        ne: 0,
+        sw: radius,
+        se: radius,
     };
 
-    let (hero_rect, hero_resp) =
-        ui.allocate_exact_size(Vec2::new(avail_w, hero_h), Sense::click_and_drag());
+    let bg_url = if !item.backdrop_path.is_empty() {
+        &item.backdrop_path
+    } else {
+        &item.poster_path
+    };
+    let tex_opt = image_cache.get_or_request_sized(bg_url, rt, client, tx, ui.ctx());
 
-    // Pointer swipe navigation
+    let title_font = egui::FontId::proportional(16.5);
+    let title_line_h = ui
+        .painter()
+        .layout_no_wrap("Ag".to_string(), title_font.clone(), theme::TEXT_PRIMARY)
+        .size()
+        .y;
+    let (img_h, footer_h) = hero_panel_heights(avail_w, title_line_h, HERO_BTN_DIAMETER);
+    let card_h = img_h + footer_h;
+
+    let (card_rect, hero_resp) =
+        ui.allocate_exact_size(Vec2::new(avail_w, card_h), Sense::click_and_drag());
+
+    // Pointer swipe navigation across either zone
     if hero_resp.dragged() {
         state.hero_drag_accum += hero_resp.drag_delta().x;
     }
@@ -585,154 +697,221 @@ fn render_hero_spotlight(
         state.hero_drag_accum = 0.0;
     }
 
-    let rounding = CornerRadius::same(14);
-    theme::paint_placeholder_gradient(ui.painter(), hero_rect, rounding);
+    // Card background fill
+    ui.painter()
+        .rect_filled(card_rect, card_rounding, theme::BG_CARD);
 
-    let bg_url = if !item.backdrop_path.is_empty() {
-        &item.backdrop_path
+    // --- Top Zone: Fixed Full-Bleed Top-Weighted Smart Crop (zero letterboxing/borders) ---
+    let img_rect = Rect::from_min_size(card_rect.min, Vec2::new(avail_w, img_h));
+    if let Some((tex_id, tex_size)) = tex_opt {
+        theme::paint_rounded_image_aspect_fill_aligned(
+            ui,
+            img_rect,
+            img_rounding,
+            tex_id,
+            tex_size,
+            HERO_CROP_Y_BIAS,
+        );
     } else {
-        &item.poster_path
-    };
-    if let Some((tex_id, tex_size)) =
-        image_cache.get_or_request_sized(bg_url, rt, client, tx, ui.ctx())
-    {
-        theme::paint_rounded_image_aspect_fill(ui, hero_rect, rounding, tex_id, tex_size);
+        theme::paint_placeholder_gradient(ui.painter(), img_rect, img_rounding);
     }
 
-    // Smooth multi-stop gradient scrim + subtle #232631 border
-    paint_hero_scrim(ui.painter(), hero_rect);
-    ui.painter().rect_stroke(
-        hero_rect,
-        rounding,
+    // --- Bottom Zone: Compact Dark Info Panel ---
+    let footer_rect = Rect::from_min_size(
+        Pos2::new(card_rect.min.x, img_rect.max.y),
+        Vec2::new(avail_w, footer_h),
+    );
+    ui.painter()
+        .rect_filled(footer_rect, footer_rounding, theme::BG_CARD);
+
+    // Subtle 1px seam divider separating artwork from the dark info panel
+    ui.painter().line_segment(
+        [
+            Pos2::new(card_rect.min.x, img_rect.max.y),
+            Pos2::new(card_rect.max.x, img_rect.max.y),
+        ],
         Stroke::new(1.0, theme::BORDER_SUBTLE),
-        egui::StrokeKind::Inside,
     );
 
-    // Overlay content anchored inside lower hero area (with room at very bottom for indicator dots)
-    let dots_band_h = if total_heroes > 1 { 18.0 } else { 8.0 };
-    let content_rect = Rect::from_min_max(
-        hero_rect.min + Vec2::new(14.0, 12.0),
-        Pos2::new(hero_rect.max.x - 14.0, hero_rect.max.y - dots_band_h),
+    let inner_left = footer_rect.min.x + HERO_PAD_X;
+    let inner_right = footer_rect.max.x - HERO_PAD_X;
+    let inner_w = (inner_right - inner_left).max(100.0);
+
+    // Row 1: Eyebrow metadata row (gold `#N TRENDING` pill + inline metadata)
+    let row1_top = footer_rect.min.y + HERO_PAD_TOP;
+    let row1_rect = Rect::from_min_size(
+        Pos2::new(inner_left, row1_top),
+        Vec2::new(inner_w, HERO_ROW1_H),
     );
-    let mut child_ui = ui.new_child(egui::UiBuilder::new().max_rect(content_rect));
-
-    child_ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-        ui.spacing_mut().item_spacing.y = 4.0;
-
-        // Dual CTAs side-by-side (~33dp height, capsule corners)
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            if paint_view_details_pill(ui).clicked() {
-                action = Some(DiscoverAction::OpenDetails(item.clone()));
-            }
-            let current = status_index.status_for(item.tmdb_id, &item.media_type, &item.imdb_id);
-            let add_label = match current {
-                Some(st) => st.as_str().to_string(),
-                None => "+ Add to Library".to_string(),
-            };
-            if paint_hero_add_pill(ui, &add_label, current.is_some()).clicked() {
-                if current.is_some() {
-                    action = Some(DiscoverAction::OpenStatusSheet(item.clone()));
-                } else {
-                    action = Some(DiscoverAction::QuickAddWatchLater(item.clone()));
-                }
-            }
-        });
-
-        ui.add_space(2.0);
-
-        // Synopsis: strictly 2 lines max with clean word wrapping and ellipsis
-        let overview = if item.overview.is_empty() {
-            "Tap View Details to load synopsis, cast, trailer, and streaming links."
-        } else {
-            &item.overview
-        };
-        let mut job = egui::text::LayoutJob::simple(
-            overview.to_string(),
-            egui::FontId::proportional(11.5),
-            theme::TEXT_HERO_EYEBROW,
-            content_rect.width(),
-        );
-        job.wrap = egui::text::TextWrapping {
-            max_rows: 2,
-            break_anywhere: false,
-            overflow_character: Some('.'),
-            ..Default::default()
-        };
-        ui.add(egui::Label::new(job).selectable(false));
-
-        // Title: bold #F8FAFC (~21sp), 1 line truncated cleanly
-        ui.add(
-            egui::Label::new(
-                egui::RichText::new(&item.title)
-                    .color(theme::TEXT_PRIMARY)
-                    .strong()
-                    .size(21.0),
-            )
-            .truncate()
-            .selectable(false),
-        );
-
-        // Eyebrow line: "#{rank} TRENDING • {CAT} • {year} • " + gold vector star + "{rating:.1} IMDb"
-        let cat = item.category();
-        let rating = item.display_rating();
-        let year = if item.release_year.is_empty() {
-            "-".to_string()
-        } else {
-            item.release_year.clone()
-        };
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
+    let mut row1_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(row1_rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    row1_ui.spacing_mut().item_spacing.x = 3.0;
+    let cat = item.category();
+    let rating = item.display_rating();
+    let year = if item.release_year.is_empty() {
+        "-".to_string()
+    } else {
+        item.release_year.clone()
+    };
+    egui::Frame::NONE
+        .fill(theme::PRIMARY)
+        .corner_radius(CornerRadius::same(255))
+        .inner_margin(egui::Margin::symmetric(8, 2))
+        .show(&mut row1_ui, |ui| {
             ui.label(
                 egui::RichText::new(format!("#{rank} TRENDING"))
-                    .color(theme::TEXT_HERO_EYEBROW)
+                    .color(theme::PRIMARY_TEXT)
                     .strong()
-                    .size(10.0),
+                    .size(9.5),
             );
-            theme::paint_dot_separator(ui, theme::TEXT_HERO_EYEBROW);
-            ui.label(
-                egui::RichText::new(cat.badge_label().to_uppercase())
-                    .color(theme::TEXT_HERO_EYEBROW)
-                    .strong()
-                    .size(10.0),
-            );
-            theme::paint_dot_separator(ui, theme::TEXT_HERO_EYEBROW);
-            ui.label(
-                egui::RichText::new(&year)
-                    .color(theme::TEXT_HERO_EYEBROW)
-                    .strong()
-                    .size(10.0),
-            );
-            if rating > 0.0 {
-                theme::paint_dot_separator(ui, theme::TEXT_HERO_EYEBROW);
-                let (star_rect, _) = ui.allocate_exact_size(Vec2::splat(10.5), Sense::hover());
-                theme::paint_star_icon(ui.painter(), star_rect, theme::GOLD_RATING);
-                ui.label(
-                    egui::RichText::new(format!("{rating:.1} IMDb"))
-                        .color(theme::GOLD_RATING)
-                        .strong()
-                        .size(10.0),
-                );
-            }
         });
-    });
+    row1_ui.add_space(2.0);
+    theme::paint_dot_separator(&mut row1_ui, theme::TEXT_MUTED);
+    row1_ui.label(
+        egui::RichText::new(cat.badge_label().to_uppercase())
+            .color(theme::TEXT_MUTED)
+            .strong()
+            .size(10.5),
+    );
+    theme::paint_dot_separator(&mut row1_ui, theme::TEXT_MUTED);
+    row1_ui.label(
+        egui::RichText::new(&year)
+            .color(theme::TEXT_MUTED)
+            .strong()
+            .size(10.5),
+    );
+    if rating > 0.0 {
+        theme::paint_dot_separator(&mut row1_ui, theme::TEXT_MUTED);
+        let (star_rect, _) = row1_ui.allocate_exact_size(Vec2::splat(11.0), Sense::hover());
+        theme::paint_star_icon(row1_ui.painter(), star_rect, theme::GOLD_RATING);
+        row1_ui.label(
+            egui::RichText::new(format!("{rating:.1} IMDb"))
+                .color(theme::GOLD_RATING)
+                .strong()
+                .size(10.5),
+        );
+    }
 
-    // Centered carousel indicator dots near the very bottom inside the hero card
+    // Row 2: Title (bold #F8FAFC, 16.5sp, strictly 1 line with clean ellipsis truncation)
+    let row2_h = title_line_h.ceil().max(20.0);
+    let row2_top = row1_rect.max.y + HERO_GAP_1_2;
+    let mut title_job = egui::text::LayoutJob::simple(
+        item.title.clone(),
+        title_font,
+        theme::TEXT_PRIMARY,
+        inner_w,
+    );
+    title_job.wrap = egui::text::TextWrapping::truncate_at_width(inner_w);
+    let title_galley = ui.painter().layout_job(title_job);
+    let title_pos = Pos2::new(
+        inner_left,
+        row2_top + (row2_h - title_galley.size().y) * 0.5,
+    );
+    ui.painter()
+        .galley(title_pos, title_galley.clone(), theme::TEXT_PRIMARY);
+    ui.painter().galley(
+        Pos2::new(title_pos.x + 0.5, title_pos.y),
+        title_galley,
+        theme::TEXT_PRIMARY,
+    );
+
+    // Row 3: Circular Icon Buttons (left, 36dp) + Carousel Dots (right)
+    let controls_h = HERO_BTN_DIAMETER.max(36.0);
+    let row3_top = row2_top + row2_h + HERO_GAP_2_3;
+    let row3_cy = row3_top + controls_h * 0.5;
+    let circle_r = HERO_BTN_DIAMETER * 0.5;
+    let hit_size = Vec2::splat(40.0);
+
+    // A1. View Details circular gold `(i)` button
+    let info_center = Pos2::new(inner_left + circle_r, row3_cy);
+    let info_hit = Rect::from_center_size(info_center, hit_size);
+    let info_resp = ui
+        .interact(info_hit, ui.scope_id().with("hero_info_btn"), Sense::click())
+        .on_hover_text("View Details");
+    let info_bg = if info_resp.hovered() {
+        theme::PRIMARY_HOVER
+    } else {
+        theme::PRIMARY
+    };
+    ui.painter().circle_filled(info_center, circle_r, info_bg);
+    ui.painter().circle_stroke(
+        info_center,
+        circle_r,
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(245, 196, 81, 140)),
+    );
+    theme::paint_info_circle_icon(
+        ui.painter(),
+        Rect::from_center_size(info_center, Vec2::splat(18.0)),
+        theme::PRIMARY_TEXT,
+    );
+    if info_resp.clicked() {
+        consumed_click = true;
+        action = Some(DiscoverAction::OpenDetails(item.clone()));
+    }
+
+    // A2. Add to Library / Status circular button (8dp visual gap)
+    let add_center = Pos2::new(info_center.x + HERO_BTN_DIAMETER + 8.0, row3_cy);
+    let add_hit = Rect::from_center_size(add_center, hit_size);
+    let current = status_index.status_for(item.tmdb_id, &item.media_type, &item.imdb_id);
+    let add_resp = ui.interact(add_hit, ui.scope_id().with("hero_add_btn"), Sense::click());
+    let add_bg = if add_resp.hovered() {
+        Color32::from_rgba_unmultiplied(26, 31, 44, 225)
+    } else {
+        Color32::from_rgba_unmultiplied(14, 17, 24, 195)
+    };
+    if let Some(st) = current {
+        let (_s_bg, s_border, s_fg) = theme::status_pill_colors(st);
+        ui.painter().circle_filled(add_center, circle_r, add_bg);
+        ui.painter()
+            .circle_stroke(add_center, circle_r, Stroke::new(1.2, s_border));
+        theme::paint_check_icon(
+            ui.painter(),
+            Rect::from_center_size(add_center, Vec2::splat(16.0)),
+            s_fg,
+        );
+        if add_resp.on_hover_text(st.as_str()).clicked() {
+            consumed_click = true;
+            action = Some(DiscoverAction::OpenStatusSheet(item.clone()));
+        }
+    } else {
+        ui.painter().circle_filled(add_center, circle_r, add_bg);
+        ui.painter().circle_stroke(
+            add_center,
+            circle_r,
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(232, 176, 75, 110)),
+        );
+        theme::paint_clock_plus_icon(
+            ui.painter(),
+            Rect::from_center_size(add_center, Vec2::splat(18.5)),
+            Color32::from_rgb(240, 220, 176),
+        );
+        if add_resp.on_hover_text("Add to Library").clicked() {
+            consumed_click = true;
+            action = Some(DiscoverAction::QuickAddWatchLater(item.clone()));
+        }
+    }
+
+    // B. Right-aligned carousel indicator dots vertically centered on `row3_cy`
     if total_heroes > 1 {
-        let dot_gap = 5.0;
-        let active_w = 14.0;
-        let inactive_w = 4.0;
-        let dot_h = 4.0;
+        let dot_gap = 6.0;
+        let active_w = 16.0;
+        let inactive_w = 4.5;
+        let dot_h = 4.5;
         let total_w = active_w
             + (total_heroes.saturating_sub(1) as f32) * inactive_w
             + (total_heroes.saturating_sub(1) as f32) * dot_gap;
-        let mut x = hero_rect.center().x - total_w * 0.5;
-        let y = hero_rect.max.y - 10.0;
+        let mut x = inner_right - total_w;
         for i in 0..total_heroes {
             let active = i == state.hero_index;
             let w = if active { active_w } else { inactive_w };
-            let dot_rect = Rect::from_min_size(Pos2::new(x, y - dot_h * 0.5), Vec2::new(w, dot_h));
-            let hit_rect = dot_rect.expand2(Vec2::new(4.0, 8.0));
+            let dot_rect = Rect::from_min_size(
+                Pos2::new(x, row3_cy - dot_h * 0.5),
+                Vec2::new(w, dot_h),
+            );
+            let hit_rect = dot_rect.expand2(Vec2::new(4.0, 10.0));
             let dot_resp = ui.interact(
                 hit_rect,
                 ui.scope_id().with(("hero_dot", i)),
@@ -741,152 +920,32 @@ fn render_hero_spotlight(
             let color = if active {
                 theme::PRIMARY
             } else {
-                Color32::from_rgb(107, 114, 128)
+                Color32::from_rgba_unmultiplied(203, 213, 225, 105)
             };
             ui.painter()
                 .rect_filled(dot_rect, CornerRadius::same(255), color);
             if dot_resp.clicked() {
                 state.hero_index = i;
+                consumed_click = true;
                 action = None;
             }
             x += w + dot_gap;
         }
     }
 
-    if hero_resp.clicked() && action.is_none() {
+    // Outer card border drawn last on top of both zones
+    ui.painter().rect_stroke(
+        card_rect,
+        card_rounding,
+        Stroke::new(1.0, theme::BORDER_SUBTLE),
+        egui::StrokeKind::Inside,
+    );
+
+    if hero_resp.clicked() && !consumed_click && action.is_none() {
         action = Some(DiscoverAction::OpenDetails(item.clone()));
     }
 
     action
-}
-
-fn paint_view_details_pill(ui: &mut egui::Ui) -> egui::Response {
-    let font = egui::FontId::proportional(12.5);
-    let galley = ui
-        .painter()
-        .layout_no_wrap("View Details".to_string(), font, theme::PRIMARY_TEXT);
-    let icon_w = 10.0;
-    let gap = 6.0;
-    let width = galley.size().x + icon_w + gap + 26.0;
-    let height = 33.0;
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
-
-    let bg = if resp.hovered() {
-        theme::PRIMARY_HOVER
-    } else {
-        theme::PRIMARY
-    };
-    let rounding = CornerRadius::same(255);
-    ui.painter().rect_filled(rect, rounding, bg);
-    ui.painter().rect_stroke(
-        rect,
-        rounding,
-        Stroke::new(1.0, theme::PRIMARY_HOVER),
-        egui::StrokeKind::Inside,
-    );
-
-    let start_x = rect.center().x - (icon_w + gap + galley.size().x) * 0.5;
-    let tri_rect = Rect::from_center_size(
-        Pos2::new(start_x + icon_w * 0.5, rect.center().y),
-        Vec2::splat(icon_w),
-    );
-    theme::paint_play_triangle(ui.painter(), tri_rect, theme::PRIMARY_TEXT);
-    ui.painter().galley(
-        Pos2::new(start_x + icon_w + gap, rect.center().y - galley.size().y * 0.5),
-        galley,
-        theme::PRIMARY_TEXT,
-    );
-    resp
-}
-
-fn paint_hero_add_pill(ui: &mut egui::Ui, label: &str, has_status: bool) -> egui::Response {
-    let font = egui::FontId::proportional(12.5);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_string(), font, theme::TEXT_PRIMARY);
-    let icon_extra = if has_status { 16.0 } else { 0.0 };
-    let width = galley.size().x + icon_extra + 26.0;
-    let height = 33.0;
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
-
-    let bg = if resp.hovered() {
-        Color32::from_rgba_unmultiplied(28, 33, 46, 215)
-    } else {
-        Color32::from_rgba_unmultiplied(15, 18, 25, 190)
-    };
-    let rounding = CornerRadius::same(255);
-    ui.painter().rect_filled(rect, rounding, bg);
-    ui.painter().rect_stroke(
-        rect,
-        rounding,
-        Stroke::new(1.0, theme::GOLD_BORDER_SUBTLE),
-        egui::StrokeKind::Inside,
-    );
-
-    if has_status {
-        let start_x = rect.center().x - (14.0 + galley.size().x) * 0.5;
-        let chk_rect = Rect::from_center_size(
-            Pos2::new(start_x + 5.0, rect.center().y),
-            Vec2::splat(10.0),
-        );
-        theme::paint_check_icon(ui.painter(), chk_rect, theme::PRIMARY);
-        ui.painter().galley(
-            Pos2::new(start_x + 14.0, rect.center().y - galley.size().y * 0.5),
-            galley,
-            theme::TEXT_PRIMARY,
-        );
-    } else {
-        ui.painter().galley(
-            Pos2::new(
-                rect.center().x - galley.size().x * 0.5,
-                rect.center().y - galley.size().y * 0.5,
-            ),
-            galley,
-            theme::TEXT_PRIMARY,
-        );
-    }
-    resp
-}
-
-fn paint_hero_scrim(painter: &egui::Painter, rect: Rect) {
-    // Smooth multi-stop vertical scrim: transparent upper 25% -> 80% dark at ~52% -> 97% solid #0D1017 lower 40%
-    let mut v_mesh = epaint::Mesh::default();
-    let y0 = rect.min.y;
-    let y1 = rect.min.y + rect.height() * 0.25;
-    let y2 = rect.min.y + rect.height() * 0.52;
-    let y3 = rect.min.y + rect.height() * 0.66;
-    let y4 = rect.max.y;
-
-    let c0 = Color32::from_rgba_unmultiplied(13, 16, 23, 0);
-    let c1 = Color32::from_rgba_unmultiplied(13, 16, 23, 22);
-    let c2 = Color32::from_rgba_unmultiplied(13, 16, 23, 200);
-    let c3 = Color32::from_rgba_unmultiplied(13, 16, 23, 245);
-    let c4 = Color32::from_rgba_unmultiplied(13, 16, 23, 252);
-
-    let rows = [(y0, c0), (y1, c1), (y2, c2), (y3, c3), (y4, c4)];
-    for (y, c) in rows {
-        v_mesh.colored_vertex(Pos2::new(rect.min.x, y), c);
-        v_mesh.colored_vertex(Pos2::new(rect.max.x, y), c);
-    }
-    for i in 0..4u32 {
-        let base = i * 2;
-        v_mesh.add_triangle(base, base + 1, base + 2);
-        v_mesh.add_triangle(base + 1, base + 3, base + 2);
-    }
-    painter.add(egui::Shape::mesh(v_mesh));
-
-    // Subtle left gradient for crisp left-aligned text
-    let mut h_mesh = epaint::Mesh::default();
-    let left_c = Color32::from_rgba_unmultiplied(13, 16, 23, 160);
-    let right_c = Color32::from_rgba_unmultiplied(13, 16, 23, 0);
-    let x_mid = rect.min.x + rect.width() * 0.55;
-    h_mesh.colored_vertex(Pos2::new(rect.min.x, rect.min.y), left_c);
-    h_mesh.colored_vertex(Pos2::new(x_mid, rect.min.y), right_c);
-    h_mesh.colored_vertex(Pos2::new(rect.min.x, rect.max.y), left_c);
-    h_mesh.colored_vertex(Pos2::new(x_mid, rect.max.y), right_c);
-    h_mesh.add_triangle(0, 1, 2);
-    h_mesh.add_triangle(1, 3, 2);
-    painter.add(egui::Shape::mesh(h_mesh));
 }
 
 fn render_continue_watching_card(
@@ -1002,4 +1061,26 @@ fn render_continue_watching_card(
     });
 
     action
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hero_fixed_image_height_is_clamped_minimal_landscape() {
+        let (img_h, footer_h) = hero_panel_heights(380.0, 20.0, HERO_BTN_DIAMETER);
+        assert_eq!(img_h, 205.0);
+        assert!(img_h >= 190.0 && img_h <= 210.0);
+        let controls_bottom =
+            HERO_PAD_TOP + HERO_ROW1_H + HERO_GAP_1_2 + 20.0 + HERO_GAP_2_3 + HERO_BTN_DIAMETER;
+        assert!(
+            footer_h - controls_bottom >= HERO_PAD_BOTTOM,
+            "bottom clearance must be >= {HERO_PAD_BOTTOM}, got {}",
+            footer_h - controls_bottom
+        );
+
+        assert_eq!(hero_fixed_image_height(320.0), 190.0);
+        assert_eq!(hero_fixed_image_height(640.0), 210.0);
+    }
 }

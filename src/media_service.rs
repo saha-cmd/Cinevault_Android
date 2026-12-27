@@ -10,12 +10,13 @@ use crate::db::{Database, LibraryStatusIndex};
 use crate::google_drive::url_encode_component;
 use crate::imdb;
 use crate::models::{
-    CastMember, MediaCategory, MediaGenre, MediaItem, SimilarGenreSet, WatchProvider,
-    WatchProvidersResult, detect_is_anime,
+    CastMember, LibraryEntry, MediaCategory, MediaGenre, MediaItem, SimilarGenreSet,
+    WatchProvider, WatchProvidersResult, detect_is_anime,
 };
 use crate::tmdb;
 
 const DISCOVER_CACHE_TTL_SECS: i64 = 30 * 60;
+const SIM_POOL_CACHE_TTL_SECS: i64 = 6 * 60 * 60;
 const USER_AGENT: &str = concat!(
     "CineVault-Android/",
     env!("CARGO_PKG_VERSION"),
@@ -497,7 +498,7 @@ fn keyless_genre_movie_seeds(genre: MediaGenre) -> &'static [(&'static str, &'st
         ],
         MediaGenre::Animation => &[
             ("tt9362722", "Spider-Man: Across the Spider-Verse"),
-            ("tt0245429", "Spirited Away"),
+            ("tt2096673", "Inside Out"),
             ("tt0910970", "WALL-E"),
             ("tt2380307", "Coco"),
         ],
@@ -551,6 +552,38 @@ fn keyless_genre_movie_seeds(genre: MediaGenre) -> &'static [(&'static str, &'st
     }
 }
 
+/// Deterministic SQLite `discover_cache` key for a cached genre recommendation pool.
+pub fn sim_pool_cache_key(genre: MediaGenre, seed_is_anime: bool) -> String {
+    format!(
+        "sim_pool:{genre:?}:anime{}",
+        if seed_is_anime { 1 } else { 0 }
+    )
+}
+
+/// Reverse-lookup movie genres from `keyless_genre_movie_seeds` by IMDb ID or normalized title.
+/// Handles IMDb suggestion movies (like `tt15239678` "Dune: Part Two") whose `genres` are empty.
+pub fn infer_movie_genres_from_seeds(imdb_id: &str, title: &str) -> Vec<String> {
+    let target_imdb = imdb_id.trim();
+    let target_title = title.trim();
+    let mut found = Vec::new();
+    for genre in MediaGenre::ALL {
+        if genre == MediaGenre::All {
+            continue;
+        }
+        let matched = keyless_genre_movie_seeds(genre).iter().any(|(seed_id, seed_title)| {
+            (!target_imdb.is_empty() && seed_id.eq_ignore_ascii_case(target_imdb))
+                || (!target_title.is_empty() && seed_title.eq_ignore_ascii_case(target_title))
+        });
+        if matched {
+            let label = genre.label().to_string();
+            if !found.contains(&label) {
+                found.push(label);
+            }
+        }
+    }
+    found
+}
+
 async fn fetch_keyless_genre_movies(
     client: &Client,
     db: &Database,
@@ -563,7 +596,12 @@ async fn fetch_keyless_genre_movies(
         let db = db.clone();
         let genre_label = genre.label().to_string();
         join_set.spawn(async move {
-            let Ok(mut results) = imdb::search_suggestions(&client, Some(&db), title).await else {
+            let res = tokio::time::timeout(
+                Duration::from_secs(5),
+                imdb::search_suggestions(&client, Some(&db), title),
+            )
+            .await;
+            let Ok(Ok(mut results)) = res else {
                 return (idx, None);
             };
             let found = results
@@ -593,10 +631,12 @@ async fn fetch_keyless_genre_movies(
 }
 
 /// Pure grouping/filtering/dedup helper for same-genre recommendation sets.
+/// Enforces strict anime vs. non-anime parity against `seed_is_anime`.
 pub fn build_similar_genre_set(
     priority_items: Vec<MediaItem>,
     generic_items: Vec<MediaItem>,
     genre: MediaGenre,
+    seed_is_anime: bool,
     exclude_imdb: &str,
     exclude_tmdb: i64,
     status_index: &LibraryStatusIndex,
@@ -612,6 +652,11 @@ pub fn build_similar_genre_set(
         let matches_tmdb = exclude_tmdb > 0 && item.tmdb_id == exclude_tmdb;
         let is_completed = status_index.is_completed(item.tmdb_id, &item.media_type, &item.imdb_id);
         matches_imdb || matches_tmdb || is_completed
+    };
+
+    let matches_anime_parity = |item: &MediaItem| -> bool {
+        let item_is_anime = item.is_anime || item.category() == MediaCategory::Anime;
+        item_is_anime == seed_is_anime
     };
 
     let dedup_key = |item: &MediaItem| -> String {
@@ -634,7 +679,7 @@ pub fn build_similar_genre_set(
     // 1. Priority items (e.g., TMDB /recommendations or /similar) ahead of generic pool
     for mut item in priority_items {
         item.ensure_stable_id();
-        if is_excluded(&item) {
+        if !matches_anime_parity(&item) || is_excluded(&item) {
             continue;
         }
         if genre != MediaGenre::All && !item.genres.is_empty() && !genre.matches(&item.genres) {
@@ -645,15 +690,18 @@ pub fn build_similar_genre_set(
         }
     }
 
-    // 2. Generic pool filtered by `MediaGenre::matches` and sorted by rating descending
+    // 2. Generic pool filtered by anime parity + `MediaGenre::matches` and sorted by rating descending
     let mut generic_filtered: Vec<MediaItem> = generic_items
         .into_iter()
         .filter_map(|mut item| {
             item.ensure_stable_id();
-            if is_excluded(&item) {
+            if !matches_anime_parity(&item) || is_excluded(&item) {
                 return None;
             }
-            if genre != MediaGenre::All && !genre.matches(&item.genres) {
+            if genre != MediaGenre::All && !item.genres.is_empty() && !genre.matches(&item.genres) {
+                return None;
+            }
+            if genre != MediaGenre::All && item.genres.is_empty() {
                 return None;
             }
             Some(item)
@@ -708,36 +756,85 @@ pub fn build_similar_genre_set(
 }
 
 /// Fetch same-genre recommendations grouped into `All`, `Movies`, `Web Series`, and `Anime`.
+/// Checks SQLite `sim_pool:*` (6h TTL) first, wraps every source in a 6s timeout, reuses cached
+/// TVMaze page 1, and enforces strict anime parity.
 pub async fn fetch_similar_by_genre(
     client: &Client,
     db: &Database,
     settings: &AppSettings,
     status_index: &LibraryStatusIndex,
     genre: MediaGenre,
+    seed_is_anime: bool,
     exclude_imdb: &str,
     exclude_tmdb: i64,
     seed_media_type: &str,
     limit: usize,
 ) -> Result<SimilarGenreSet, String> {
+    let start_all = std::time::Instant::now();
+    let pool_key = sim_pool_cache_key(genre, seed_is_anime);
+
+    // 1. Check fresh 6h SQLite recommendation pool cache first (only skip when no TMDB key priority needed)
     let tmdb_key = settings.tmdb_api_key.trim();
+    let has_tmdb_seed = !tmdb_key.is_empty() && exclude_tmdb > 0 && exclude_tmdb < 100_000_000;
+    if !has_tmdb_seed
+        && let Ok(Some(cached_json)) = db.get_discover_cache(&pool_key, SIM_POOL_CACHE_TTL_SECS)
+        && let Ok(cached_items) = serde_json::from_str::<Vec<MediaItem>>(&cached_json)
+        && !cached_items.is_empty()
+    {
+        let mut pool = cached_items;
+        for item in &mut pool {
+            if item.genres.is_empty() && item.media_type.eq_ignore_ascii_case("movie") {
+                item.genres = infer_movie_genres_from_seeds(&item.imdb_id, &item.title);
+            }
+        }
+        let set = build_similar_genre_set(
+            Vec::new(),
+            pool,
+            genre,
+            seed_is_anime,
+            exclude_imdb,
+            exclude_tmdb,
+            status_index,
+            limit,
+        );
+        log::info!(
+            "[BecauseWatching] cache HIT {pool_key} in {}ms (all={} anime={})",
+            start_all.elapsed().as_millis(),
+            set.all.len(),
+            set.anime.len()
+        );
+        return Ok(set);
+    }
+
     let priority_fut = async {
-        if !tmdb_key.is_empty() && exclude_tmdb > 0 && exclude_tmdb < 100_000_000 {
-            match tmdb::fetch_tmdb_recommendations(client, tmdb_key, exclude_tmdb, seed_media_type)
-                .await
-            {
-                Ok(items) => items,
-                Err(err) => {
+        let t0 = std::time::Instant::now();
+        if has_tmdb_seed {
+            let res = tokio::time::timeout(
+                Duration::from_secs(6),
+                tmdb::fetch_tmdb_recommendations(client, tmdb_key, exclude_tmdb, seed_media_type),
+            )
+            .await;
+            let items = match res {
+                Ok(Ok(v)) => v,
+                Ok(Err(err)) => {
                     log::warn!("[TMDB] Recommendations failed: {err}");
                     Vec::new()
                 }
-            }
+                Err(_) => {
+                    log::warn!("[BecauseWatching] TMDB recs timed out after 6s");
+                    Vec::new()
+                }
+            };
+            (items, t0.elapsed().as_millis())
         } else {
-            Vec::new()
+            (Vec::new(), 0)
         }
     };
 
     // Gather any already-cached Discover pools from SQLite first
     let mut cached_pool = Vec::new();
+    let cached_tv_page1 = load_cached_discover(db, settings, MediaCategory::WebSeries, MediaGenre::All, 1);
+    let has_cached_tv = cached_tv_page1.is_some();
     for cat in MediaCategory::ALL {
         if let Some(items) = load_cached_discover(db, settings, cat, genre, 1) {
             cached_pool.extend(items);
@@ -749,24 +846,84 @@ pub async fn fetch_similar_by_genre(
         }
     }
 
-    // Fetch keyless genre pools concurrently across IMDb movies, TVMaze series, and Jikan/AniList anime
-    let movies_fut = fetch_keyless_genre_movies(client, db, genre);
-    let tvmaze_page_fut = fetch_tvmaze_shows_page(client, db, 1);
-    let tvmaze_search_fut = async {
-        if genre != MediaGenre::All {
-            search_tvmaze(client, db, genre.label()).await
+    // Fetch keyless genre pools concurrently with strict 6s per-source timeouts & anime parity
+    let movies_fut = async {
+        let t0 = std::time::Instant::now();
+        if seed_is_anime {
+            (Vec::new(), 0)
         } else {
-            Vec::new()
+            let items = tokio::time::timeout(
+                Duration::from_secs(6),
+                fetch_keyless_genre_movies(client, db, genre),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                log::warn!("[BecauseWatching] IMDb movies timed out for {genre:?}");
+                Vec::new()
+            });
+            (items, t0.elapsed().as_millis())
+        }
+    };
+    let tvmaze_page_fut = async {
+        let t0 = std::time::Instant::now();
+        if seed_is_anime || has_cached_tv {
+            (Vec::new(), 0)
+        } else {
+            let items = tokio::time::timeout(
+                Duration::from_secs(6),
+                fetch_tvmaze_shows_page(client, db, 1),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default();
+            (items, t0.elapsed().as_millis())
+        }
+    };
+    let tvmaze_search_fut = async {
+        let t0 = std::time::Instant::now();
+        if !seed_is_anime && genre != MediaGenre::All {
+            let items = tokio::time::timeout(
+                Duration::from_secs(6),
+                search_tvmaze(client, db, genre.label()),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                log::warn!("[BecauseWatching] TVMaze search timed out for {genre:?}");
+                Vec::new()
+            });
+            (items, t0.elapsed().as_millis())
+        } else {
+            (Vec::new(), 0)
         }
     };
     let anime_fut = async {
-        match fetch_jikan_top_anime(client, 1, genre).await {
-            Ok(v) if !v.is_empty() => v,
-            _ => fetch_anilist_trending(client, 1).await.unwrap_or_default(),
+        let t0 = std::time::Instant::now();
+        if !seed_is_anime {
+            (Vec::new(), 0)
+        } else {
+            let items = tokio::time::timeout(Duration::from_secs(6), async {
+                match fetch_jikan_top_anime(client, 1, genre).await {
+                    Ok(v) if !v.is_empty() => v,
+                    _ => fetch_anilist_trending(client, 1).await.unwrap_or_default(),
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                log::warn!("[BecauseWatching] Anime fetch timed out for {genre:?}");
+                Vec::new()
+            });
+            (items, t0.elapsed().as_millis())
         }
     };
 
-    let (priority_items, genre_movies, tv_page, tv_search, anime_items) = tokio::join!(
+    let (
+        (priority_items, tmdb_ms),
+        (genre_movies, imdb_ms),
+        (tv_page, tv_page_ms),
+        (tv_search, tv_search_ms),
+        (anime_items, anime_ms),
+    ) = tokio::join!(
         priority_fut,
         movies_fut,
         tvmaze_page_fut,
@@ -776,14 +933,15 @@ pub async fn fetch_similar_by_genre(
 
     let mut generic_pool = cached_pool;
     generic_pool.extend(genre_movies);
-    if let Ok(tv_list) = tv_page {
-        generic_pool.extend(tv_list);
-    }
+    generic_pool.extend(tv_page);
     generic_pool.extend(tv_search);
     generic_pool.extend(anime_items);
 
     for item in &mut generic_pool {
         item.ensure_stable_id();
+        if item.genres.is_empty() && item.media_type.eq_ignore_ascii_case("movie") {
+            item.genres = infer_movie_genres_from_seeds(&item.imdb_id, &item.title);
+        }
         if item.imdb_rating <= 0.0
             && !item.imdb_id.is_empty()
             && let Ok(Some((avg, _))) = db.get_imdb_rating(&item.imdb_id)
@@ -792,15 +950,472 @@ pub async fn fetch_similar_by_genre(
         }
     }
 
-    Ok(build_similar_genre_set(
+    // Cache the unfiltered (no seed exclusion) parity-enforced pool for 6h instant loads
+    let cacheable = build_similar_genre_set(
+        Vec::new(),
+        generic_pool.clone(),
+        genre,
+        seed_is_anime,
+        "",
+        0,
+        &LibraryStatusIndex::default(),
+        24,
+    );
+    let to_cache = if seed_is_anime {
+        &cacheable.anime
+    } else {
+        &cacheable.all
+    };
+    if !to_cache.is_empty()
+        && let Ok(json) = serde_json::to_string(to_cache)
+    {
+        let _ = db.set_discover_cache(&pool_key, &json);
+    }
+
+    let set = build_similar_genre_set(
         priority_items,
         generic_pool,
         genre,
+        seed_is_anime,
         exclude_imdb,
         exclude_tmdb,
         status_index,
         limit,
-    ))
+    );
+    log::info!(
+        "[BecauseWatching] fetched {pool_key} in {}ms (tmdb={}ms imdb={}ms tv_p1={}ms tv_q={}ms anime={}ms tv_cached={} -> all={} anime={})",
+        start_all.elapsed().as_millis(),
+        tmdb_ms,
+        imdb_ms,
+        tv_page_ms,
+        tv_search_ms,
+        anime_ms,
+        has_cached_tv,
+        set.all.len(),
+        set.anime.len()
+    );
+    Ok(set)
+}
+
+/// Fast synchronous genre fallback when `entry.genres` is empty (e.g., IMDb suggestion items
+/// added directly to Watching before opening Details):
+/// 1. Cached Discover items in SQLite matching `entry.imdb_id` or normalized `(media_type, title)`.
+/// 2. Reverse lookup across `keyless_genre_movie_seeds` by `entry.imdb_id`.
+pub fn infer_genres_from_local_sources(
+    entry: &LibraryEntry,
+    db: &Database,
+    _settings: &AppSettings,
+) -> Vec<String> {
+    let target_imdb = entry.imdb_id.trim();
+    let target_type = entry.media_type.trim();
+    let target_title = entry.title.trim();
+
+    if let Ok(payloads) = db.list_discover_cache_payloads() {
+        let mut title_match_genres: Option<Vec<String>> = None;
+        for payload in payloads {
+            let Ok(items) = serde_json::from_str::<Vec<MediaItem>>(&payload) else {
+                continue;
+            };
+            for item in items {
+                if item.genres.is_empty() {
+                    continue;
+                }
+                if !target_imdb.is_empty()
+                    && !item.imdb_id.trim().is_empty()
+                    && item.imdb_id.trim().eq_ignore_ascii_case(target_imdb)
+                {
+                    return item.genres;
+                }
+                if title_match_genres.is_none()
+                    && !target_title.is_empty()
+                    && item.media_type.trim().eq_ignore_ascii_case(target_type)
+                    && item.title.trim().eq_ignore_ascii_case(target_title)
+                {
+                    title_match_genres = Some(item.genres);
+                }
+            }
+        }
+        if let Some(genres) = title_match_genres {
+            return genres;
+        }
+    }
+
+    infer_movie_genres_from_seeds(&entry.imdb_id, &entry.title)
+}
+
+/// Build cross-shelf exclusion sets from ALL active Watching entries so no Watching show
+/// ever appears as a recommendation in any shelf.
+pub fn build_watching_exclusion_sets(
+    entries: &[LibraryEntry],
+) -> (HashSet<String>, HashSet<String>) {
+    let mut exclude_keys = HashSet::new();
+    let mut exclude_titles = HashSet::new();
+    for entry in entries {
+        let imdb = entry.imdb_id.trim().to_lowercase();
+        if !imdb.is_empty() {
+            exclude_keys.insert(format!("imdb:{imdb}"));
+        }
+        let mtype = entry.media_type.trim().to_lowercase();
+        if entry.tmdb_id > 0 {
+            exclude_keys.insert(format!("tmdb:{mtype}:{}", entry.tmdb_id));
+        }
+        let key = entry.item_key();
+        if !key.is_empty() {
+            exclude_keys.insert(key);
+        }
+        let title = entry.title.trim().to_lowercase();
+        if !title.is_empty() {
+            exclude_titles.insert(format!("{mtype}:{title}"));
+        }
+    }
+    (exclude_keys, exclude_titles)
+}
+
+/// Pure multi-seed interleaving, deduplication, exclusion, and anime-parity merger.
+/// Round-robins `priority_per_seed` first, then rating-sorted `pools_per_genre`.
+pub fn merge_interleaved_recommendations(
+    priority_per_seed: Vec<Vec<MediaItem>>,
+    pools_per_genre: Vec<Vec<MediaItem>>,
+    target_is_anime: bool,
+    exclude_keys: &HashSet<String>,
+    exclude_titles: &HashSet<String>,
+    status_index: &LibraryStatusIndex,
+    limit: usize,
+) -> Vec<MediaItem> {
+    let cap = limit.max(1);
+
+    let dedup_key = |item: &MediaItem| -> String {
+        if !item.imdb_id.trim().is_empty() {
+            format!("imdb:{}", item.imdb_id.trim().to_lowercase())
+        } else if item.tmdb_id > 0 {
+            format!("tmdb:{}:{}", item.media_type.trim().to_lowercase(), item.tmdb_id)
+        } else {
+            format!(
+                "title:{}:{}",
+                item.media_type.trim().to_lowercase(),
+                item.title.trim().to_lowercase()
+            )
+        }
+    };
+
+    let is_excluded = |item: &MediaItem| -> bool {
+        let item_is_anime = item.is_anime || item.category() == MediaCategory::Anime;
+        if item_is_anime != target_is_anime {
+            return true;
+        }
+        if status_index.is_completed(item.tmdb_id, &item.media_type, &item.imdb_id) {
+            return true;
+        }
+        let imdb = item.imdb_id.trim().to_lowercase();
+        if !imdb.is_empty() && exclude_keys.contains(&format!("imdb:{imdb}")) {
+            return true;
+        }
+        let mtype = item.media_type.trim().to_lowercase();
+        if item.tmdb_id > 0 && exclude_keys.contains(&format!("tmdb:{mtype}:{}", item.tmdb_id)) {
+            return true;
+        }
+        let item_key = crate::models::compute_item_key(item.tmdb_id, &item.media_type, &item.imdb_id);
+        if exclude_keys.contains(&item_key) {
+            return true;
+        }
+        let title = item.title.trim().to_lowercase();
+        if !title.is_empty()
+            && (exclude_titles.contains(&format!("{mtype}:{title}"))
+                || exclude_titles.contains(&title))
+        {
+            return true;
+        }
+        false
+    };
+
+    // 1. Filter priority lists first, then round-robin interleave so excluded entries never skip a slot
+    let filtered_priority: Vec<Vec<MediaItem>> = priority_per_seed
+        .into_iter()
+        .map(|list| {
+            list.into_iter()
+                .filter_map(|mut item| {
+                    item.ensure_stable_id();
+                    if is_excluded(&item) {
+                        None
+                    } else {
+                        Some(item)
+                    }
+                })
+                .collect()
+        })
+        .collect();
+
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+
+    let max_priority_len = filtered_priority.iter().map(Vec::len).max().unwrap_or(0);
+    for round in 0..max_priority_len {
+        if out.len() >= cap {
+            break;
+        }
+        for list in &filtered_priority {
+            if let Some(item) = list.get(round)
+                && seen.insert(dedup_key(item))
+            {
+                out.push(item.clone());
+                if out.len() >= cap {
+                    return out;
+                }
+            }
+        }
+    }
+
+    // 2. Filter out excluded & already-seen items, sort each genre pool by rating desc, and round-robin interleave
+    let filtered_pools: Vec<Vec<MediaItem>> = pools_per_genre
+        .into_iter()
+        .map(|pool| {
+            let mut valid: Vec<MediaItem> = pool
+                .into_iter()
+                .filter_map(|mut item| {
+                    item.ensure_stable_id();
+                    if is_excluded(&item) || seen.contains(&dedup_key(&item)) {
+                        None
+                    } else {
+                        Some(item)
+                    }
+                })
+                .collect();
+            valid.sort_by(|a, b| {
+                b.display_rating()
+                    .partial_cmp(&a.display_rating())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.title.cmp(&b.title))
+            });
+            valid
+        })
+        .collect();
+
+    let max_pool_len = filtered_pools.iter().map(Vec::len).max().unwrap_or(0);
+    for round in 0..max_pool_len {
+        if out.len() >= cap {
+            break;
+        }
+        for pool in &filtered_pools {
+            if let Some(item) = pool.get(round)
+                && seen.insert(dedup_key(item))
+            {
+                out.push(item.clone());
+                if out.len() >= cap {
+                    return out;
+                }
+            }
+        }
+    }
+
+    out
+}
+
+/// Synchronously build initial recommendations from cached Discover feeds + in-memory items
+/// so category shelves display immediately before network fetches finish.
+pub fn build_cached_group_recommendations(
+    db: &Database,
+    settings: &AppSettings,
+    status_index: &LibraryStatusIndex,
+    category: MediaCategory,
+    group_entries: &[LibraryEntry],
+    all_watching_entries: &[LibraryEntry],
+    discover_items: &[MediaItem],
+    limit: usize,
+) -> (Vec<MediaGenre>, Vec<MediaItem>) {
+    let target_is_anime = category == MediaCategory::Anime;
+    let mut primary_genres = Vec::new();
+    for entry in group_entries {
+        let g = MediaGenre::from_genres(&entry.genres).or_else(|| {
+            let inferred = infer_genres_from_local_sources(entry, db, settings);
+            MediaGenre::from_genres(&inferred)
+        });
+        if let Some(genre) = g
+            && genre != MediaGenre::All
+            && !primary_genres.contains(&genre)
+        {
+            primary_genres.push(genre);
+        }
+    }
+
+    let fetch_genres: Vec<MediaGenre> = if primary_genres.is_empty() {
+        vec![MediaGenre::All]
+    } else {
+        primary_genres.clone()
+    };
+
+    let mut base_cache: Vec<MediaItem> = discover_items.to_vec();
+    for cat in MediaCategory::ALL {
+        if let Some(items) = load_cached_discover(db, settings, cat, MediaGenre::All, 1) {
+            base_cache.extend(items);
+        }
+    }
+    // Backfill empty movie genres from seed lookup so IMDb suggestion movies show instantly
+    for item in &mut base_cache {
+        if item.genres.is_empty() && item.media_type.eq_ignore_ascii_case("movie") {
+            item.genres = infer_movie_genres_from_seeds(&item.imdb_id, &item.title);
+        }
+    }
+
+    let mut pools_per_genre = Vec::with_capacity(fetch_genres.len());
+    for g in &fetch_genres {
+        let mut pool: Vec<MediaItem> = Vec::new();
+        // 1. Check 6h sim_pool cache FIRST for instant render on subsequent loads
+        let sim_key = sim_pool_cache_key(*g, target_is_anime);
+        if let Ok(Some(json)) = db.get_discover_cache(&sim_key, i64::MAX / 2)
+            && let Ok(sim_items) = serde_json::from_str::<Vec<MediaItem>>(&json)
+        {
+            pool.extend(sim_items);
+        }
+        // 2. Also include cached Discover feeds with movie genre backfill
+        for cat in MediaCategory::ALL {
+            if let Some(mut items) = load_cached_discover(db, settings, cat, *g, 1) {
+                for item in &mut items {
+                    if item.genres.is_empty() && item.media_type.eq_ignore_ascii_case("movie") {
+                        item.genres = infer_movie_genres_from_seeds(&item.imdb_id, &item.title);
+                    }
+                }
+                pool.extend(items);
+            }
+        }
+        for item in &base_cache {
+            if *g == MediaGenre::All || g.matches(&item.genres) {
+                pool.push(item.clone());
+            }
+        }
+        pools_per_genre.push(pool);
+    }
+
+    let (exclude_keys, exclude_titles) = build_watching_exclusion_sets(all_watching_entries);
+    let items = merge_interleaved_recommendations(
+        Vec::new(),
+        pools_per_genre,
+        target_is_anime,
+        &exclude_keys,
+        &exclude_titles,
+        status_index,
+        limit,
+    );
+    (primary_genres, items)
+}
+
+/// Fetch blended, interleaved, strictly parity-enforced recommendations for a category group
+/// of active Watching entries (Movie, WebSeries, or Anime).
+pub async fn fetch_similar_for_group(
+    client: &Client,
+    db: &Database,
+    settings: &AppSettings,
+    status_index: &LibraryStatusIndex,
+    category: MediaCategory,
+    group_entries: Vec<LibraryEntry>,
+    all_watching_entries: Vec<LibraryEntry>,
+    limit: usize,
+) -> Result<(Vec<MediaGenre>, Vec<MediaItem>), String> {
+    let start_group = std::time::Instant::now();
+    let target_is_anime = category == MediaCategory::Anime;
+    let tmdb_key = settings.tmdb_api_key.trim().to_string();
+
+    let mut primary_genres: Vec<MediaGenre> = Vec::new();
+    let mut fetch_genres: Vec<MediaGenre> = Vec::new();
+    let mut priority_per_seed: Vec<Vec<MediaItem>> = Vec::new();
+
+    for entry in &group_entries {
+        let mut resolved_genre = MediaGenre::from_genres(&entry.genres);
+
+        // Local-only fast genre fallback (SQLite discover_cache + seed reverse lookup).
+        // Do NOT block shelf loading on slow multi-API fetch_full_details (Wikidata/Wikipedia).
+        if resolved_genre.is_none() {
+            let inferred = infer_genres_from_local_sources(entry, db, settings);
+            if !inferred.is_empty() {
+                let _ = db.update_entry_genres_if_empty(
+                    entry.tmdb_id,
+                    &entry.media_type,
+                    &entry.imdb_id,
+                    &inferred,
+                );
+                resolved_genre = MediaGenre::from_genres(&inferred);
+            }
+        }
+
+        match resolved_genre {
+            Some(g) if g != MediaGenre::All => {
+                if !primary_genres.contains(&g) {
+                    primary_genres.push(g);
+                }
+                if !fetch_genres.contains(&g) {
+                    fetch_genres.push(g);
+                }
+            }
+            _ => {
+                if !fetch_genres.contains(&MediaGenre::All) {
+                    fetch_genres.push(MediaGenre::All);
+                }
+            }
+        }
+
+        // Collect TMDB priority recommendations per seed with a tight 6s timeout when configured
+        if !tmdb_key.is_empty() && entry.tmdb_id > 0 && entry.tmdb_id < 100_000_000 {
+            match tokio::time::timeout(
+                Duration::from_secs(6),
+                tmdb::fetch_tmdb_recommendations(
+                    client,
+                    &tmdb_key,
+                    entry.tmdb_id,
+                    &entry.media_type,
+                ),
+            )
+            .await
+            {
+                Ok(Ok(recs)) if !recs.is_empty() => priority_per_seed.push(recs),
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => log::warn!("[TMDB] Group recs failed for {}: {err}", entry.title),
+                Err(_) => log::warn!("[BecauseWatching] TMDB recs timed out for {}", entry.title),
+            }
+        }
+    }
+
+    if fetch_genres.is_empty() {
+        fetch_genres.push(MediaGenre::All);
+    }
+
+    // Fetch each unique genre pool once across the group
+    let mut pools_per_genre: Vec<Vec<MediaItem>> = Vec::new();
+    for g in &fetch_genres {
+        if let Ok(set) = fetch_similar_by_genre(
+            client,
+            db,
+            settings,
+            status_index,
+            *g,
+            target_is_anime,
+            "",
+            0,
+            "",
+            limit,
+        )
+        .await
+        {
+            let pool = if target_is_anime { set.anime } else { set.all };
+            pools_per_genre.push(pool);
+        }
+    }
+
+    let (exclude_keys, exclude_titles) = build_watching_exclusion_sets(&all_watching_entries);
+    let items = merge_interleaved_recommendations(
+        priority_per_seed,
+        pools_per_genre,
+        target_is_anime,
+        &exclude_keys,
+        &exclude_titles,
+        status_index,
+        limit,
+    );
+
+    log::info!(
+        "[BecauseWatching] group {category:?} resolved={fetch_genres:?} finished in {}ms with {} items",
+        start_group.elapsed().as_millis(),
+        items.len()
+    );
+    Ok((primary_genres, items))
 }
 
 /// Keyless search across IMDb Suggestions + TVMaze + Jikan (plus optional TMDB).
@@ -2080,8 +2695,19 @@ mod tests {
             ..Default::default()
         };
 
+        let tmdb_priority_anime = MediaItem {
+            tmdb_id: 99999,
+            media_type: "tv".into(),
+            is_anime: true,
+            title: "Anime Priority Leak".into(),
+            imdb_id: "tt9999991".into(),
+            imdb_rating: 9.2,
+            genres: vec!["Sci-Fi".into()],
+            ..Default::default()
+        };
+
         let set = build_similar_genre_set(
-            vec![tmdb_priority_arrival.clone()],
+            vec![tmdb_priority_arrival.clone(), tmdb_priority_anime],
             vec![
                 seed_item,
                 completed_matrix,
@@ -2091,24 +2717,309 @@ mod tests {
                 non_scifi_comedy,
             ],
             MediaGenre::SciFi,
+            false,
             "tt0816692",
             157336,
             &status_index,
             12,
         );
 
-        // Priority TMDB match stays first, followed by rating-sorted generic matches
-        assert_eq!(set.all.len(), 3);
+        // Non-anime seed: strictly excludes anime from both priority & generic pools
+        assert_eq!(set.all.len(), 2);
         assert_eq!(set.all[0].title, "Arrival");
-        assert_eq!(set.all[1].title, "Steins;Gate");
-        assert_eq!(set.all[2].title, "Severance");
+        assert_eq!(set.all[1].title, "Severance");
+        assert!(set.all.iter().all(|i| !i.is_anime && i.category() != MediaCategory::Anime));
 
-        // Grouped buckets match categories cleanly
+        // Grouped buckets match categories cleanly and anime bucket is empty
         assert_eq!(set.movies.len(), 1);
         assert_eq!(set.movies[0].title, "Arrival");
         assert_eq!(set.web_series.len(), 1);
         assert_eq!(set.web_series[0].title, "Severance");
-        assert_eq!(set.anime.len(), 1);
-        assert_eq!(set.anime[0].title, "Steins;Gate");
+        assert!(set.anime.is_empty());
+    }
+
+    #[test]
+    fn similar_genre_set_anime_seed_returns_only_anime_including_anime_movies() {
+        let status_index = LibraryStatusIndex::default();
+
+        let priority_live_action = MediaItem {
+            tmdb_id: 329865,
+            media_type: "movie".into(),
+            is_anime: false,
+            title: "Arrival".into(),
+            imdb_id: "tt2543164".into(),
+            imdb_rating: 7.9,
+            genres: vec!["Sci-Fi".into()],
+            ..Default::default()
+        };
+        let priority_anime_movie = MediaItem {
+            tmdb_id: 372058,
+            media_type: "movie".into(),
+            is_anime: true,
+            title: "Your Name.".into(),
+            imdb_id: "tt5311514".into(),
+            imdb_rating: 8.4,
+            genres: vec!["Sci-Fi".into(), "Animation".into()],
+            ..Default::default()
+        };
+        let generic_web_series = MediaItem {
+            tmdb_id: 95396,
+            media_type: "tv".into(),
+            is_anime: false,
+            title: "Severance".into(),
+            imdb_id: "tt11280740".into(),
+            imdb_rating: 8.7,
+            genres: vec!["Sci-Fi".into()],
+            ..Default::default()
+        };
+        let generic_anime_series = MediaItem {
+            tmdb_id: 42509,
+            media_type: "tv".into(),
+            is_anime: true,
+            title: "Steins;Gate".into(),
+            imdb_id: "tt1910272".into(),
+            imdb_rating: 8.8,
+            genres: vec!["Sci-Fi".into(), "Thriller".into()],
+            ..Default::default()
+        };
+
+        let set = build_similar_genre_set(
+            vec![priority_live_action, priority_anime_movie],
+            vec![generic_web_series, generic_anime_series],
+            MediaGenre::SciFi,
+            true,
+            "tt9999999",
+            55555,
+            &status_index,
+            12,
+        );
+
+        assert!(set.movies.is_empty());
+        assert!(set.web_series.is_empty());
+        assert_eq!(set.all.len(), 2);
+        assert_eq!(set.all[0].title, "Your Name.");
+        assert_eq!(set.all[1].title, "Steins;Gate");
+        assert_eq!(set.anime.len(), 2);
+        assert!(set.all.iter().all(|i| i.is_anime || i.category() == MediaCategory::Anime));
+        assert!(set.anime.iter().all(|i| i.is_anime || i.category() == MediaCategory::Anime));
+    }
+
+    #[test]
+    fn infer_genres_recovers_dune_from_seed_and_updates_db_only_when_empty() {
+        let db = Database::open_in_memory().unwrap();
+        let settings = AppSettings::default();
+
+        // Reverse lookup across keyless_genre_movie_seeds when genres are empty
+        let mut dune = LibraryEntry {
+            tmdb_id: 10015239678,
+            media_type: "movie".into(),
+            title: "Dune: Part Two".into(),
+            imdb_id: "tt15239678".into(),
+            genres: Vec::new(),
+            date_updated: "2026-10-01T00:00:00Z".into(),
+            ..Default::default()
+        };
+        db.upsert_library_entry(&mut dune).unwrap();
+        let original_updated = dune.date_updated.clone();
+
+        let inferred = infer_genres_from_local_sources(&dune, &db, &settings);
+        assert_eq!(MediaGenre::from_genres(&inferred), Some(MediaGenre::SciFi));
+
+        // Persist inferred genres only when DB row is empty; date_updated must not change
+        assert!(
+            db.update_entry_genres_if_empty(dune.tmdb_id, &dune.media_type, &dune.imdb_id, &inferred)
+                .unwrap()
+        );
+        let reloaded = db.get_entry(dune.tmdb_id, "movie").unwrap().unwrap();
+        assert_eq!(MediaGenre::from_genres(&reloaded.genres), Some(MediaGenre::SciFi));
+        assert_eq!(reloaded.date_updated, original_updated);
+
+        // Second call must NOT overwrite already populated genres
+        assert!(
+            !db.update_entry_genres_if_empty(
+                dune.tmdb_id,
+                &dune.media_type,
+                &dune.imdb_id,
+                &["Comedy".to_string()]
+            )
+            .unwrap()
+        );
+        let reloaded_again = db.get_entry(dune.tmdb_id, "movie").unwrap().unwrap();
+        assert_eq!(reloaded_again.genres, reloaded.genres);
+
+        // Also verify SQLite discover_cache match fallback works by IMDb ID
+        let cached = vec![MediaItem {
+            tmdb_id: 999,
+            media_type: "tv".into(),
+            title: "Cached Mystery".into(),
+            imdb_id: "tt7777777".into(),
+            genres: vec!["Mystery".into(), "Crime".into()],
+            ..Default::default()
+        }];
+        db.set_discover_cache(
+            "discover:WebSeries:All:p1:tmdb0",
+            &serde_json::to_string(&cached).unwrap(),
+        )
+        .unwrap();
+        let mystery_entry = LibraryEntry {
+            tmdb_id: 999,
+            media_type: "tv".into(),
+            title: "Cached Mystery".into(),
+            imdb_id: "tt7777777".into(),
+            genres: Vec::new(),
+            ..Default::default()
+        };
+        let from_cache = infer_genres_from_local_sources(&mystery_entry, &db, &settings);
+        assert_eq!(from_cache, vec!["Mystery".to_string(), "Crime".to_string()]);
+    }
+
+    #[test]
+    fn merge_interleaved_recommendations_dedups_excludes_watching_and_enforces_parity() {
+        use crate::models::WatchStatus;
+
+        let watching_a = LibraryEntry {
+            tmdb_id: 10,
+            media_type: "tv".into(),
+            title: "The Mentalist".into(),
+            imdb_id: "tt1196946".into(),
+            status: WatchStatus::Watching,
+            ..Default::default()
+        };
+        let watching_b = LibraryEntry {
+            tmdb_id: 20,
+            media_type: "movie".into(),
+            title: "Dune: Part Two".into(),
+            imdb_id: "tt15239678".into(),
+            status: WatchStatus::Watching,
+            ..Default::default()
+        };
+        let (exclude_keys, exclude_titles) =
+            build_watching_exclusion_sets(&[watching_a.clone(), watching_b.clone()]);
+
+        let mut status_index = LibraryStatusIndex::default();
+        status_index.by_imdb.insert("tt9000001".into(), WatchStatus::Completed);
+
+        let make = |tmdb: i64, mt: &str, anime: bool, title: &str, imdb: &str, rating: f64| {
+            MediaItem {
+                tmdb_id: tmdb,
+                media_type: mt.into(),
+                is_anime: anime,
+                title: title.into(),
+                imdb_id: imdb.into(),
+                imdb_rating: rating,
+                ..Default::default()
+            }
+        };
+
+        let priority_per_seed = vec![
+            vec![
+                make(1, "tv", false, "Priority A1", "tt1000001", 8.0),
+                make(2, "tv", true, "Priority Anime Leak", "tt1000002", 9.9),
+                make(3, "tv", false, "Priority A2", "tt1000003", 7.9),
+            ],
+            vec![
+                make(4, "tv", false, "Priority B1", "tt2000001", 8.1),
+                make(10, "tv", false, "The Mentalist", "tt1196946", 8.2),
+            ],
+        ];
+        let pools_per_genre = vec![
+            vec![
+                make(5, "movie", false, "Pool1 Low", "tt3000001", 7.5),
+                make(6, "movie", false, "Pool1 High", "tt3000002", 9.0),
+                make(7, "movie", false, "Completed Show", "tt9000001", 9.5),
+            ],
+            vec![
+                make(8, "tv", false, "Pool2 Dup", "tt1000001", 9.8),
+                make(9, "tv", false, "Pool2 Best", "tt4000001", 8.9),
+                make(20, "movie", false, "Dune: Part Two", "tt15239678", 8.8),
+                make(11, "tv", true, "Pool2 Anime Leak", "tt4000002", 9.2),
+            ],
+        ];
+
+        let merged = merge_interleaved_recommendations(
+            priority_per_seed,
+            pools_per_genre,
+            false,
+            &exclude_keys,
+            &exclude_titles,
+            &status_index,
+            18,
+        );
+
+        let titles: Vec<&str> = merged.iter().map(|i| i.title.as_str()).collect();
+        // Priority round-robin (A1, B1, A2), then rating-sorted pool round-robin (Pool1 High, Pool2 Best, Pool1 Low)
+        assert_eq!(
+            titles,
+            vec!["Priority A1", "Priority B1", "Priority A2", "Pool1 High", "Pool2 Best", "Pool1 Low"]
+        );
+        assert!(merged.iter().all(|i| !i.is_anime && i.category() != MediaCategory::Anime));
+    }
+
+    #[test]
+    fn scifi_matches_hyphenated_tvmaze_and_backfills_cached_imdb_movies() {
+        use crate::models::WatchStatus;
+
+        assert!(MediaGenre::SciFi.matches(&["Science-Fiction".into()]));
+        assert!(MediaGenre::SciFi.matches(&["Science Fiction".into()]));
+        assert!(MediaGenre::SciFi.matches(&["Sci-Fi & Fantasy".into()]));
+
+        let db = Database::open_in_memory().unwrap();
+        let settings = AppSettings::default();
+        let status_index = LibraryStatusIndex::default();
+
+        let dune_watching = LibraryEntry {
+            tmdb_id: 10015239678,
+            media_type: "movie".into(),
+            title: "Dune: Part Two".into(),
+            imdb_id: "tt15239678".into(),
+            status: WatchStatus::Watching,
+            genres: Vec::new(),
+            ..Default::default()
+        };
+
+        // Cached IMDb suggestion movies with EMPTY genres
+        let cached_movies = vec![
+            MediaItem {
+                tmdb_id: 10015239678,
+                media_type: "movie".into(),
+                title: "Dune: Part Two".into(),
+                imdb_id: "tt15239678".into(),
+                genres: Vec::new(),
+                ..Default::default()
+            },
+            MediaItem {
+                tmdb_id: 1000816692,
+                media_type: "movie".into(),
+                title: "Interstellar".into(),
+                imdb_id: "tt0816692".into(),
+                genres: Vec::new(),
+                ..Default::default()
+            },
+            MediaItem {
+                tmdb_id: 1001375666,
+                media_type: "movie".into(),
+                title: "Inception".into(),
+                imdb_id: "tt1375666".into(),
+                genres: Vec::new(),
+                ..Default::default()
+            },
+        ];
+
+        let (genres, items) = build_cached_group_recommendations(
+            &db,
+            &settings,
+            &status_index,
+            MediaCategory::Movie,
+            &[dune_watching.clone()],
+            &[dune_watching],
+            &cached_movies,
+            18,
+        );
+
+        assert_eq!(genres, vec![MediaGenre::SciFi]);
+        let titles: Vec<&str> = items.iter().map(|i| i.title.as_str()).collect();
+        assert!(titles.contains(&"Interstellar"));
+        assert!(titles.contains(&"Inception"));
+        assert!(!titles.contains(&"Dune: Part Two"));
     }
 }

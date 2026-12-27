@@ -204,6 +204,7 @@ impl MediaGenre {
             if self == MediaGenre::SciFi {
                 gl.contains("sci-fi")
                     || gl.contains("science fiction")
+                    || gl.contains("science-fiction")
                     || gl.contains("scifi")
                     || gl.contains("sci fi")
             } else if self == MediaGenre::Action {
@@ -339,20 +340,49 @@ pub fn parse_duration_seconds(raw: &str) -> Option<i64> {
     }
 }
 
+/// True only for real upstream TMDB numeric IDs (excludes 0, negatives, and synthetic >= 100M IDs).
+pub fn is_real_tmdb_id(tmdb_id: i64) -> bool {
+    tmdb_id > 0 && tmdb_id < 100_000_000
+}
+
+/// Normalize media type string to lowercase `"tv"` or `"movie"`.
+pub fn normalize_media_type(media_type: &str) -> String {
+    if media_type.trim().eq_ignore_ascii_case("tv") {
+        "tv".to_string()
+    } else {
+        "movie".to_string()
+    }
+}
+
+/// Canonical cross-platform key matching Desktop CineVault:
+/// 1. `imdb:{lower_imdb}` when non-empty
+/// 2. `tmdb:{media_type}:{tmdb_id}` for real positive TMDB IDs (< 100_000_000)
+/// 3. `title:{media_type}:{norm_title}:{year}` fallback for keyless/synthetic items
+pub fn compute_canonical_item_key(
+    tmdb_id: i64,
+    media_type: &str,
+    imdb_id: &str,
+    title: &str,
+    release_year: &str,
+) -> String {
+    let trimmed_imdb = imdb_id.trim();
+    if !trimmed_imdb.is_empty() {
+        return format!("imdb:{}", trimmed_imdb.to_ascii_lowercase());
+    }
+    let mt = normalize_media_type(media_type);
+    if is_real_tmdb_id(tmdb_id) {
+        return format!("tmdb:{mt}:{tmdb_id}");
+    }
+    format!(
+        "title:{mt}:{}:{}",
+        title.trim().to_lowercase(),
+        release_year.trim()
+    )
+}
+
 /// Deterministic key for tombstones and cross-source matching.
 pub fn compute_item_key(tmdb_id: i64, media_type: &str, imdb_id: &str) -> String {
-    let mt = if media_type.trim().is_empty() {
-        "movie"
-    } else {
-        media_type.trim()
-    };
-    if tmdb_id > 0 {
-        format!("{mt}:{tmdb_id}")
-    } else if !imdb_id.trim().is_empty() {
-        format!("imdb:{}:{}", mt, imdb_id.trim())
-    } else {
-        format!("{mt}:0")
-    }
+    compute_canonical_item_key(tmdb_id, media_type, imdb_id, "", "")
 }
 
 /// Cast member displayed in the Details horizontal strip.
@@ -512,6 +542,7 @@ impl MediaItem {
             paused_at_seconds: 0,
             date_added: now.clone(),
             date_updated: now,
+            extra: serde_json::Map::new(),
         };
         entry.clamp_progress();
         entry
@@ -550,6 +581,10 @@ pub struct LibraryEntry {
     pub paused_at_seconds: i64,
     pub date_added: String,
     pub date_updated: String,
+    /// Unknown Desktop/future fields (e.g. `watch_priority`, `priority`, `data_source`)
+    /// preserved transparently across deserialization, SQLite persistence, and v2 re-export.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 impl LibraryEntry {
@@ -565,7 +600,13 @@ impl LibraryEntry {
     }
 
     pub fn item_key(&self) -> String {
-        compute_item_key(self.tmdb_id, &self.media_type, &self.imdb_id)
+        compute_canonical_item_key(
+            self.tmdb_id,
+            &self.media_type,
+            &self.imdb_id,
+            &self.title,
+            &self.release_year,
+        )
     }
 
     pub fn display_rating(&self) -> f64 {
@@ -744,6 +785,17 @@ pub struct SyncMergeSummary {
     pub unchanged: usize,
 }
 
+/// Detailed counts returned from `Database::merge_remote_sync_detailed`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SyncMergeReport {
+    pub summary: SyncMergeSummary,
+    pub before_count: usize,
+    pub after_count: usize,
+    pub remote_count: usize,
+    pub remote_deleted_count: usize,
+    pub valid_tombstone_deletes: usize,
+}
+
 /// Grouped same-genre recommendations split across All, Movies, Web Series, and Anime.
 #[derive(Debug, Clone, Default)]
 pub struct SimilarGenreSet {
@@ -765,11 +817,11 @@ pub enum AppEvent {
     },
     DiscoverError(String),
     BecauseWatchingLoaded {
-        seed_tmdb_id: i64,
-        seed_imdb_id: String,
-        seed_title: String,
-        genre: MediaGenre,
-        set: SimilarGenreSet,
+        category: MediaCategory,
+        group_key: String,
+        heading_titles: String,
+        primary_genres: Vec<MediaGenre>,
+        items: Vec<MediaItem>,
     },
     DetailsSimilarLoaded {
         seed_tmdb_id: i64,
