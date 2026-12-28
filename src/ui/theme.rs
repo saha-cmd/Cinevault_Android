@@ -217,18 +217,125 @@ pub fn glass_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     ui.add(btn)
 }
 
+fn clamp_corner_radius(rect: Rect, rounding: CornerRadius) -> CornerRadius {
+    let max_r = (rect.width().min(rect.height()) * 0.5).max(0.0).floor().clamp(0.0, 255.0) as u8;
+    CornerRadius {
+        nw: rounding.nw.min(max_r),
+        ne: rounding.ne.min(max_r),
+        sw: rounding.sw.min(max_r),
+        se: rounding.se.min(max_r),
+    }
+}
+
+fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let k = t.clamp(0.0, 1.0);
+    let ch = |x: u8, y: u8| -> u8 {
+        (x as f32 + (y as f32 - x as f32) * k).round().clamp(0.0, 255.0) as u8
+    };
+    Color32::from_rgba_unmultiplied(
+        ch(a.r(), b.r()),
+        ch(a.g(), b.g()),
+        ch(a.b(), b.b()),
+        ch(a.a(), b.a()),
+    )
+}
+
 /// Paint a subtle obsidian-to-slate vertical placeholder gradient for loading/missing artwork.
+/// Strictly obeys `rounding: CornerRadius` using smooth quarter-circle corner arcs so zero
+/// rectangular mesh vertices protrude past rounded corners.
 pub fn paint_placeholder_gradient(painter: &egui::Painter, rect: Rect, rounding: CornerRadius) {
-    painter.rect_filled(rect, rounding, BG_CARD);
-    let mut mesh = epaint::Mesh::default();
+    if rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return;
+    }
     let top_c = Color32::from_rgb(24, 29, 42);
     let bot_c = Color32::from_rgb(11, 14, 21);
-    mesh.colored_vertex(Pos2::new(rect.min.x, rect.min.y), top_c);
-    mesh.colored_vertex(Pos2::new(rect.max.x, rect.min.y), top_c);
-    mesh.colored_vertex(Pos2::new(rect.min.x, rect.max.y), bot_c);
-    mesh.colored_vertex(Pos2::new(rect.max.x, rect.max.y), bot_c);
-    mesh.add_triangle(0, 1, 2);
-    mesh.add_triangle(1, 3, 2);
+    let r = clamp_corner_radius(rect, rounding);
+
+    if r == CornerRadius::ZERO {
+        let mut mesh = epaint::Mesh::default();
+        mesh.colored_vertex(Pos2::new(rect.min.x, rect.min.y), top_c);
+        mesh.colored_vertex(Pos2::new(rect.max.x, rect.min.y), top_c);
+        mesh.colored_vertex(Pos2::new(rect.min.x, rect.max.y), bot_c);
+        mesh.colored_vertex(Pos2::new(rect.max.x, rect.max.y), bot_c);
+        mesh.add_triangle(0, 1, 2);
+        mesh.add_triangle(1, 3, 2);
+        painter.add(egui::Shape::mesh(mesh));
+        return;
+    }
+
+    let h = rect.height().max(1.0);
+    let color_at = |y: f32| lerp_color(top_c, bot_c, (y - rect.min.y) / h);
+    let segments = 12usize;
+    let mut ring: Vec<Pos2> = Vec::with_capacity((segments + 1) * 4);
+
+    let push_arc = |pts: &mut Vec<Pos2>, center: Pos2, rad: f32, start_angle: f32, end_angle: f32| {
+        if rad <= 0.0 {
+            pts.push(center);
+            return;
+        }
+        for i in 0..=segments {
+            let t = i as f32 / segments as f32;
+            let angle = start_angle + (end_angle - start_angle) * t;
+            pts.push(Pos2::new(
+                center.x + rad * angle.cos(),
+                center.y + rad * angle.sin(),
+            ));
+        }
+    };
+
+    let pi = std::f32::consts::PI;
+    let frac_pi_2 = std::f32::consts::FRAC_PI_2;
+    let r_nw = r.nw as f32;
+    let r_ne = r.ne as f32;
+    let r_se = r.se as f32;
+    let r_sw = r.sw as f32;
+
+    // Clockwise perimeter: NE -> SE -> SW -> NW
+    push_arc(
+        &mut ring,
+        Pos2::new(rect.max.x - r_ne, rect.min.y + r_ne),
+        r_ne,
+        -frac_pi_2,
+        0.0,
+    );
+    push_arc(
+        &mut ring,
+        Pos2::new(rect.max.x - r_se, rect.max.y - r_se),
+        r_se,
+        0.0,
+        frac_pi_2,
+    );
+    push_arc(
+        &mut ring,
+        Pos2::new(rect.min.x + r_sw, rect.max.y - r_sw),
+        r_sw,
+        frac_pi_2,
+        pi,
+    );
+    push_arc(
+        &mut ring,
+        Pos2::new(rect.min.x + r_nw, rect.min.y + r_nw),
+        r_nw,
+        pi,
+        3.0 * frac_pi_2,
+    );
+
+    if ring.len() < 3 {
+        return;
+    }
+
+    let center = rect.center();
+    let mut mesh = epaint::Mesh::default();
+    mesh.colored_vertex(center, color_at(center.y));
+    for p in &ring {
+        mesh.colored_vertex(*p, color_at(p.y));
+    }
+    let count = ring.len() as u32;
+    for i in 0..count {
+        let a = 1 + i;
+        let b = 1 + ((i + 1) % count);
+        mesh.add_triangle(0, a, b);
+    }
     painter.add(egui::Shape::mesh(mesh));
 }
 
@@ -275,10 +382,11 @@ pub fn paint_rounded_image_aspect_fill_aligned(
     tex_size: Vec2,
     y_bias: f32,
 ) {
+    let clamped = clamp_corner_radius(rect, corner_radius);
     let uv = aspect_fill_uv_aligned(rect, tex_size, y_bias);
     egui::Image::new(egui::load::SizedTexture::new(tex_id, tex_size))
         .uv(uv)
-        .corner_radius(corner_radius)
+        .corner_radius(clamped)
         .paint_at(ui, rect);
 }
 
@@ -290,10 +398,11 @@ pub fn paint_rounded_image_aspect_fill(
     tex_id: egui::TextureId,
     tex_size: Vec2,
 ) {
+    let clamped = clamp_corner_radius(rect, corner_radius);
     let uv = aspect_fill_uv(tex_size, rect.size());
     egui::Image::new(egui::load::SizedTexture::new(tex_id, tex_size))
         .uv(uv)
-        .corner_radius(corner_radius)
+        .corner_radius(clamped)
         .paint_at(ui, rect);
 }
 
@@ -1455,5 +1564,71 @@ mod tests {
                 assert_ne!(c, other, "each WatchStatus must have a distinct dot color");
             }
         }
+    }
+
+    #[test]
+    fn placeholder_gradient_obeys_corner_radius_and_zero_radius() {
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(104.0, 156.0));
+        let radius = 10.0;
+        let ctx = egui::Context::default();
+        let raw_input = egui::RawInput {
+            screen_rect: Some(rect),
+            ..Default::default()
+        };
+
+        // Rounded corners: zero vertices may lie in the outer corner triangles
+        let mut out_rounded = ctx.run_ui(raw_input.clone(), |ui| {
+            paint_placeholder_gradient(ui.painter(), rect, CornerRadius::same(10));
+        });
+        out_rounded.textures_delta.clear();
+        let mut found_rounded_mesh = false;
+        let corners = [
+            (Pos2::new(rect.min.x + radius, rect.min.y + radius), true, true),
+            (Pos2::new(rect.max.x - radius, rect.min.y + radius), false, true),
+            (Pos2::new(rect.min.x + radius, rect.max.y - radius), true, false),
+            (Pos2::new(rect.max.x - radius, rect.max.y - radius), false, false),
+        ];
+        for clipped in &out_rounded.shapes {
+            if let egui::Shape::Mesh(mesh) = &clipped.shape {
+                found_rounded_mesh = true;
+                for v in &mesh.vertices {
+                    for &(c, is_left, is_top) in &corners {
+                        let in_x = if is_left { v.pos.x < c.x } else { v.pos.x > c.x };
+                        let in_y = if is_top { v.pos.y < c.y } else { v.pos.y > c.y };
+                        if in_x && in_y {
+                            let dist = (v.pos - c).length();
+                            assert!(
+                                dist <= radius + 0.5,
+                                "vertex {:?} protrudes outside rounded corner center {:?} (dist={dist})",
+                                v.pos,
+                                c
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert!(found_rounded_mesh, "expected rounded placeholder mesh");
+
+        // Zero radius: exact rectangular corners (0,0) and (104,156) preserved
+        let mut out_zero = ctx.run_ui(raw_input, |ui| {
+            paint_placeholder_gradient(ui.painter(), rect, CornerRadius::ZERO);
+        });
+        out_zero.textures_delta.clear();
+        let mut has_tl = false;
+        let mut has_br = false;
+        for clipped in &out_zero.shapes {
+            if let egui::Shape::Mesh(mesh) = &clipped.shape {
+                for v in &mesh.vertices {
+                    if v.pos == rect.min {
+                        has_tl = true;
+                    }
+                    if v.pos == rect.max {
+                        has_br = true;
+                    }
+                }
+            }
+        }
+        assert!(has_tl && has_br, "zero-radius gradient must keep exact corners");
     }
 }

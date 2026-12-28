@@ -2041,9 +2041,12 @@ pub async fn fetch_full_details(
     let mut providers = build_fallback_providers(&item, &settings.streaming_region);
 
     // 1. Optional TMDB enrichment when API key is configured and ID is a real TMDB ID (< 100M)
+    let mut real_tmdb_id: Option<i64> = item
+        .resolved_tmdb_id
+        .filter(|&id| crate::models::is_real_tmdb_id(id))
+        .or_else(|| crate::models::is_real_tmdb_id(item.tmdb_id).then_some(item.tmdb_id));
     if !settings.tmdb_api_key.trim().is_empty()
-        && item.tmdb_id > 0
-        && item.tmdb_id < 100_000_000
+        && crate::models::is_real_tmdb_id(item.tmdb_id)
         && let Ok(Some((tmdb_item, tmdb_providers))) = tmdb::fetch_tmdb_details(
             client,
             settings.tmdb_api_key.trim(),
@@ -2053,6 +2056,7 @@ pub async fn fetch_full_details(
         )
         .await
     {
+        real_tmdb_id = Some(item.tmdb_id);
         merge_media_item_fields(&mut item, &tmdb_item);
         if !tmdb_providers.flatrate.is_empty()
             || !tmdb_providers.rent.is_empty()
@@ -2078,31 +2082,128 @@ pub async fn fetch_full_details(
     if item.is_anime {
         enrich_from_jikan(client, &mut item).await;
     }
-    // 4. Keyless TV series enrichment (TVMaze episodes/runtimes/cast)
+    // 4. Keyless TV series enrichment (TVMaze episodes/runtimes/cast; can backfill imdb_id)
     else if item.media_type.eq_ignore_ascii_case("tv") {
         enrich_from_tvmaze(client, &mut item).await;
     }
 
-    // 5a. Keyless Wikidata (P345) + Wikipedia synopsis & runtime fallback
-    if (item.overview.is_empty()
+    // 5a. Keyless Wikidata (P345) + Wikipedia synopsis/runtime + TMDB ID (P4947/P4983)
+    let needs_wiki_meta = item.overview.is_empty()
         || item.overview.starts_with("Starring:")
-        || item.runtime <= 0)
-        && !item.imdb_id.is_empty()
+        || item.runtime <= 0;
+    let needs_cinejoy_tmdb = real_tmdb_id.is_none()
+        && matches!(item.category(), MediaCategory::Movie | MediaCategory::WebSeries);
+    if (needs_wiki_meta || needs_cinejoy_tmdb) && !item.imdb_id.is_empty() {
+        let resolved = enrich_from_wikidata_wikipedia(client, &mut item, needs_wiki_meta).await;
+        if real_tmdb_id.is_none() {
+            real_tmdb_id = resolved;
+        }
+    }
+
+    // 5a-fallback. Dedicated lightweight Wikidata lookup if still unresolved
+    if real_tmdb_id.is_none()
+        && matches!(item.category(), MediaCategory::Movie | MediaCategory::WebSeries)
+        && !item.imdb_id.trim().is_empty()
     {
-        enrich_from_wikidata_wikipedia(client, &mut item).await;
+        real_tmdb_id =
+            resolve_real_tmdb_id_via_wikidata(client, &item.imdb_id, &item.media_type).await;
     }
 
-    // 5b. Keyless Wikidata cast enrichment (Movies, and fallback for TV/Anime if still empty)
-    if item.cast.is_empty() && !item.imdb_id.is_empty() {
-        enrich_cast_from_wikidata(client, &mut item, &initial_starring).await;
+    // 5b + 6 + Hero Backdrop concurrently (adds zero latency to details load)
+    let hero_backdrop_fut = resolve_clean_hero_backdrop(
+        client,
+        &item,
+        real_tmdb_id,
+        settings.tmdb_api_key.trim(),
+    );
+    let mut cast_item = item.clone();
+    let cast_fut = async {
+        if cast_item.cast.is_empty() && !cast_item.imdb_id.is_empty() {
+            enrich_cast_from_wikidata(client, &mut cast_item, &initial_starring).await;
+            Some(cast_item.cast)
+        } else {
+            None
+        }
+    };
+    let mut omdb_item = item.clone();
+    let omdb_fut = async {
+        if !settings.omdb_api_key.trim().is_empty() && !omdb_item.imdb_id.is_empty() {
+            enrich_from_omdb(client, settings.omdb_api_key.trim(), &mut omdb_item).await;
+            Some(omdb_item)
+        } else {
+            None
+        }
+    };
+    let (resolved_hero_backdrop, cast_opt, omdb_opt) =
+        tokio::join!(hero_backdrop_fut, cast_fut, omdb_fut);
+    if let Some(hero_url) = resolved_hero_backdrop {
+        item.hero_backdrop_url = Some(hero_url);
+    }
+    log::info!(
+        "[HeroBackdrop] Resolved clean backdrop for \"{}\": {:?}",
+        item.title,
+        item.hero_backdrop_url
+    );
+    if let Some(new_cast) = cast_opt
+        && !new_cast.is_empty()
+    {
+        item.cast = new_cast;
+    }
+    if let Some(enriched_omdb) = omdb_opt {
+        merge_media_item_fields(&mut item, &enriched_omdb);
+        if !enriched_omdb.rotten_tomatoes_rating.is_empty() {
+            item.rotten_tomatoes_rating = enriched_omdb.rotten_tomatoes_rating;
+        }
+        if !enriched_omdb.metacritic_rating.is_empty() {
+            item.metacritic_rating = enriched_omdb.metacritic_rating;
+        }
     }
 
-    // 6. Optional OMDb enrichment (RT / Metacritic / plot / IMDb rating)
-    if !settings.omdb_api_key.trim().is_empty() && !item.imdb_id.is_empty() {
-        enrich_from_omdb(client, settings.omdb_api_key.trim(), &mut item).await;
+    // 6b. Optional TMDB /3/find fallback for Cinejoy direct URL when real TMDB ID is still unknown
+    if real_tmdb_id.is_none()
+        && matches!(item.category(), MediaCategory::Movie | MediaCategory::WebSeries)
+        && !settings.tmdb_api_key.trim().is_empty()
+        && !item.imdb_id.trim().is_empty()
+        && let Ok(Ok(Some(found_id))) = tokio::time::timeout(
+            Duration::from_secs(5),
+            tmdb::find_tmdb_id_by_imdb(
+                client,
+                settings.tmdb_api_key.trim(),
+                &item.imdb_id,
+                &item.media_type,
+            ),
+        )
+        .await
+    {
+        real_tmdb_id = Some(found_id);
+        log::info!(
+            "[Cinejoy] Resolved real TMDB ID {found_id} via TMDB /3/find for \"{}\" ({})",
+            item.title,
+            item.imdb_id
+        );
     }
 
-    // 6b. Final safety net: populate cast from initial IMDb "Starring:" names if still empty
+    // Persist ONLY in transient field (never overwrites `item.tmdb_id` primary key).
+    item.resolved_tmdb_id = real_tmdb_id.filter(|&id| crate::models::is_real_tmdb_id(id));
+
+    if matches!(item.category(), MediaCategory::Movie | MediaCategory::WebSeries) {
+        if let Some(id) = item.resolved_tmdb_id {
+            log::info!(
+                "[Cinejoy] Using real TMDB ID {id} for \"{}\" ({})",
+                item.title,
+                item.imdb_id
+            );
+        } else {
+            log::info!(
+                "[Cinejoy] Falling back to homepage for \"{}\" (imdb_id=\"{}\", year=\"{}\")",
+                item.title,
+                item.imdb_id,
+                item.release_year
+            );
+        }
+    }
+
+    // 6c. Final safety net: populate cast from initial IMDb "Starring:" names if still empty
     if item.cast.is_empty() && !initial_starring.is_empty() {
         item.cast = initial_starring
             .iter()
@@ -2127,8 +2228,12 @@ pub async fn fetch_full_details(
         );
     }
 
-    // Refresh fallback provider links in case imdb_id or category was updated during enrichment
-    let extra_links = build_fallback_providers(&item, &settings.streaming_region);
+    // Refresh fallback provider links in case imdb_id, category, or resolved Cinejoy URL updated
+    let extra_links = build_fallback_providers_with_tmdb_id(
+        &item,
+        &settings.streaming_region,
+        item.resolved_tmdb_id,
+    );
     for link in extra_links.flatrate {
         if !providers
             .flatrate
@@ -2138,6 +2243,7 @@ pub async fn fetch_full_details(
             providers.flatrate.push(link);
         }
     }
+    apply_resolved_cinejoy_url(&mut providers, &item);
 
     (item, providers)
 }
@@ -2202,9 +2308,226 @@ fn merge_media_item_fields(dst: &mut MediaItem, src: &MediaItem) {
     if src.is_anime {
         dst.is_anime = true;
     }
+    if dst
+        .resolved_tmdb_id
+        .is_none_or(|id| !crate::models::is_real_tmdb_id(id))
+        && let Some(id) = src.resolved_tmdb_id
+        && crate::models::is_real_tmdb_id(id)
+    {
+        dst.resolved_tmdb_id = Some(id);
+    }
+    if let Some(url) = src
+        .hero_backdrop_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        dst.hero_backdrop_url = Some(url.to_string());
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct CinemetaMetaResponse {
+    meta: Option<CinemetaMeta>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CinemetaMeta {
+    #[serde(default)]
+    background: String,
+}
+
+async fn check_image_url_usable(client: &Client, url: &str) -> bool {
+    let head = client
+        .head(url)
+        .timeout(Duration::from_secs(4))
+        .send()
+        .await;
+    let resp = match head {
+        Ok(r) if r.status().as_u16() == 405 => match client
+            .get(url)
+            .header("Range", "bytes=0-0")
+            .timeout(Duration::from_secs(4))
+            .send()
+            .await
+        {
+            Ok(g) => g,
+            Err(_) => return false,
+        },
+        Ok(r) => r,
+        Err(_) => return false,
+    };
+    if !resp.status().is_success() && resp.status().as_u16() != 206 {
+        return false;
+    }
+    let is_image = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_ascii_lowercase().starts_with("image/"))
+        .unwrap_or(false);
+    if !is_image {
+        return false;
+    }
+    if let Some(cl) = resp
+        .headers()
+        .get(reqwest::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        && resp.status().as_u16() != 206
+    {
+        return cl >= 2048;
+    }
+    if let Some(cr) = resp
+        .headers()
+        .get(reqwest::header::CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        && let Some(total) = cr.rsplit('/').next().and_then(|s| s.trim().parse::<u64>().ok())
+    {
+        return total >= 2048;
+    }
+    true
+}
+
+/// Resolve a clean 16:9 widescreen hero backdrop URL (never modifies `item.tmdb_id`):
+/// 1. TMDB textless 16:9 backdrop (when API key + real TMDB ID exist)
+/// 2. Keyless Metahub / Cinemeta background (when valid `tt[0-9]+` IMDb ID exists)
+/// 3. `None` (caller falls back to distinct `item.backdrop_path` or blurred ambient poster)
+pub async fn resolve_clean_hero_backdrop(
+    client: &Client,
+    item: &MediaItem,
+    real_tmdb_id: Option<i64>,
+    tmdb_api_key: &str,
+) -> Option<String> {
+    // Priority 1: TMDB textless 16:9
+    let tmdb_key = tmdb_api_key.trim();
+    let candidate_tmdb = real_tmdb_id
+        .filter(|&id| crate::models::is_real_tmdb_id(id))
+        .or_else(|| crate::models::is_real_tmdb_id(item.tmdb_id).then_some(item.tmdb_id));
+    if !tmdb_key.is_empty()
+        && let Some(id) = candidate_tmdb
+        && let Ok(Some(url)) =
+            tmdb::fetch_best_clean_backdrop(client, tmdb_key, id, &item.media_type).await
+    {
+        return Some(url);
+    }
+
+    // Priority 2: Keyless Metahub / Cinemeta by IMDb ID
+    if let Some(clean_imdb) = sanitize_imdb_id(&item.imdb_id) {
+        let metahub_url = format!("https://images.metahub.space/background/medium/{clean_imdb}/img");
+        if check_image_url_usable(client, &metahub_url).await {
+            return Some(metahub_url);
+        }
+
+        let kind = if item.media_type.trim().eq_ignore_ascii_case("tv")
+            || item.category() == MediaCategory::WebSeries
+        {
+            "series"
+        } else {
+            "movie"
+        };
+        let cinemeta_url = format!("https://v3-cinemeta.strem.io/meta/{kind}/{clean_imdb}.json");
+        if let Ok(resp) = client
+            .get(&cinemeta_url)
+            .timeout(Duration::from_secs(4))
+            .send()
+            .await
+            && resp.status().is_success()
+            && let Ok(parsed) = resp.json::<CinemetaMetaResponse>().await
+            && let Some(bg) = parsed
+                .meta
+                .map(|m| upgrade_http_to_https(&m.background))
+                .filter(|s| !s.is_empty())
+        {
+            return Some(bg);
+        }
+    }
+
+    None
+}
+
+/// Update ONLY the `"Cinejoy"` provider link in place using `item.resolved_tmdb_id`.
+pub fn apply_resolved_cinejoy_url(providers: &mut WatchProvidersResult, item: &MediaItem) {
+    if !matches!(item.category(), MediaCategory::Movie | MediaCategory::WebSeries) {
+        return;
+    }
+    let url = build_cinejoy_url(item, item.resolved_tmdb_id);
+    if let Some(existing) = providers
+        .flatrate
+        .iter_mut()
+        .find(|p| p.provider_name == "Cinejoy")
+    {
+        existing.link = url;
+    }
+}
+
+/// Extract the first contiguous 4 ASCII digits from a year/date string.
+pub fn extract_four_digit_year(raw: &str) -> Option<&str> {
+    let bytes = raw.as_bytes();
+    if bytes.len() < 4 {
+        return None;
+    }
+    for i in 0..=bytes.len() - 4 {
+        if bytes[i..i + 4].iter().all(|b| b.is_ascii_digit()) {
+            return raw.get(i..i + 4);
+        }
+    }
+    None
+}
+
+/// Build a lowercase hyphen-separated ASCII slug matching `cinejoy.pk` URL conventions.
+pub fn slugify_cinejoy_title(title: &str) -> String {
+    let mut out = String::with_capacity(title.len());
+    let mut pending_dash = false;
+    for ch in title.chars() {
+        if ch == '\'' || ch == '\u{2019}' {
+            continue;
+        }
+        if ch.is_ascii_alphanumeric() {
+            if pending_dash && !out.is_empty() {
+                out.push('-');
+            }
+            out.push(ch.to_ascii_lowercase());
+            pending_dash = false;
+        } else {
+            pending_dash = true;
+        }
+    }
+    out
+}
+
+/// Build the direct `cinejoy.pk` title URL when a real TMDB ID, slug, and 4-digit year are known.
+/// Never leaks synthetic (`>= 100_000_000`) IDs; falls back cleanly to `"https://cinejoy.pk/"`.
+pub fn build_cinejoy_url(item: &MediaItem, real_tmdb_id: Option<i64>) -> String {
+    let resolved_id = real_tmdb_id
+        .filter(|&id| crate::models::is_real_tmdb_id(id))
+        .or_else(|| crate::models::is_real_tmdb_id(item.tmdb_id).then_some(item.tmdb_id));
+    let kind = if item.media_type.trim().eq_ignore_ascii_case("tv")
+        || item.category() == MediaCategory::WebSeries
+    {
+        "series"
+    } else {
+        "movie"
+    };
+    let slug = slugify_cinejoy_title(&item.title);
+    let year = extract_four_digit_year(&item.release_year);
+
+    if let (Some(id), false, Some(yr)) = (resolved_id, slug.is_empty(), year) {
+        format!("https://cinejoy.pk/{kind}/{id}-{slug}-{yr}")
+    } else {
+        "https://cinejoy.pk/".to_string()
+    }
 }
 
 pub fn build_fallback_providers(item: &MediaItem, region: &str) -> WatchProvidersResult {
+    build_fallback_providers_with_tmdb_id(item, region, item.resolved_tmdb_id)
+}
+
+pub fn build_fallback_providers_with_tmdb_id(
+    item: &MediaItem,
+    region: &str,
+    real_tmdb_id: Option<i64>,
+) -> WatchProvidersResult {
     let encoded_title = url_encode_component(&item.title);
     let mut flatrate = Vec::new();
 
@@ -2222,6 +2545,14 @@ pub fn build_fallback_providers(item: &MediaItem, region: &str) -> WatchProvider
             link: format!("https://aniwatchtv.to/search?keyword={encoded_title}"),
         });
     } else {
+        if matches!(item.category(), MediaCategory::Movie | MediaCategory::WebSeries) {
+            flatrate.push(WatchProvider {
+                provider_name: "Cinejoy".to_string(),
+                logo_path: String::new(),
+                provider_type: "Web Stream".to_string(),
+                link: build_cinejoy_url(item, real_tmdb_id),
+            });
+        }
         flatrate.push(WatchProvider {
             provider_name: "Net11".to_string(),
             logo_path: String::new(),
@@ -2234,14 +2565,6 @@ pub fn build_fallback_providers(item: &MediaItem, region: &str) -> WatchProvider
             provider_type: "Web Stream".to_string(),
             link: format!("https://vidbox.to/search?q={encoded_title}"),
         });
-        if matches!(item.category(), MediaCategory::Movie | MediaCategory::WebSeries) {
-            flatrate.push(WatchProvider {
-                provider_name: "Cinejoy".to_string(),
-                logo_path: String::new(),
-                provider_type: "Web Stream".to_string(),
-                link: "https://cinejoy.pk/".to_string(),
-            });
-        }
     }
 
     let imdb_link = if !item.imdb_id.is_empty() {
@@ -3080,26 +3403,93 @@ async fn search_anilist_anime(client: &Client, search: &str) -> Vec<MediaItem> {
 // Wikidata (P345) + Wikipedia Keyless Synopsis & Runtime Enricher
 // ============================================================================
 
-#[derive(Debug, Deserialize)]
-struct WikidataSparqlResponse {
-    results: WikidataResults,
+/// Parse a real numeric TMDB ID from a Wikidata SPARQL JSON payload across ALL bindings.
+/// Prefers `tmdb_tv_id` (`P4983`) for `"tv"`/series and `tmdb_movie_id` (`P4947`) for movies.
+pub fn parse_wikidata_tmdb_id(json: &serde_json::Value, media_type: &str) -> Option<i64> {
+    let bindings = json
+        .get("results")
+        .and_then(|r| r.get("bindings"))
+        .and_then(|b| b.as_array())?;
+    let key = if media_type.trim().eq_ignore_ascii_case("tv")
+        || media_type.trim().eq_ignore_ascii_case("series")
+    {
+        "tmdb_tv_id"
+    } else {
+        "tmdb_movie_id"
+    };
+    for binding in bindings {
+        let Some(val) = binding.get(key).and_then(|entry| entry.get("value")) else {
+            continue;
+        };
+        let parsed = match val {
+            serde_json::Value::String(s) => {
+                let tail = s.trim().rsplit('/').next().unwrap_or(s.trim());
+                tail.trim().parse::<i64>().ok()
+            }
+            serde_json::Value::Number(n) => n.as_i64(),
+            _ => None,
+        };
+        if let Some(id) = parsed
+            && crate::models::is_real_tmdb_id(id)
+        {
+            return Some(id);
+        }
+    }
+    None
 }
 
-#[derive(Debug, Deserialize)]
-struct WikidataResults {
-    #[serde(default)]
-    bindings: Vec<WikidataBinding>,
-}
-
-#[derive(Debug, Deserialize)]
-struct WikidataBinding {
-    article: Option<WikidataValue>,
-    runtime: Option<WikidataValue>,
-}
-
-#[derive(Debug, Deserialize)]
-struct WikidataValue {
-    value: String,
+/// Lightweight keyless Wikidata SPARQL lookup returning a real TMDB ID for an IMDb ID.
+pub async fn resolve_real_tmdb_id_via_wikidata(
+    client: &Client,
+    imdb_id: &str,
+    media_type: &str,
+) -> Option<i64> {
+    let clean_imdb = sanitize_imdb_id(imdb_id)?;
+    let sparql = format!(
+        "SELECT ?tmdb_movie_id ?tmdb_tv_id WHERE {{ \
+         ?item wdt:P345 \"{clean_imdb}\" . \
+         OPTIONAL {{ ?item wdt:P4947 ?tmdb_movie_id . }} \
+         OPTIONAL {{ ?item wdt:P4983 ?tmdb_tv_id . }} \
+         }} LIMIT 10"
+    );
+    let url = format!(
+        "https://query.wikidata.org/sparql?format=json&query={}",
+        url_encode_component(&sparql)
+    );
+    log::info!("[Cinejoy] Resolving TMDB ID via Wikidata for {clean_imdb} ({media_type})");
+    let resp = match client
+        .get(&url)
+        .header("Accept", "application/sparql-results+json")
+        .header("User-Agent", USER_AGENT)
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            log::warn!("[Cinejoy] Wikidata request failed for {clean_imdb}: {err}");
+            return None;
+        }
+    };
+    if !resp.status().is_success() {
+        log::warn!(
+            "[Cinejoy] Wikidata HTTP {} for {clean_imdb}",
+            resp.status()
+        );
+        return None;
+    }
+    let json: serde_json::Value = match resp.json().await {
+        Ok(v) => v,
+        Err(err) => {
+            log::warn!("[Cinejoy] Wikidata JSON parse error for {clean_imdb}: {err}");
+            return None;
+        }
+    };
+    let resolved = parse_wikidata_tmdb_id(&json, media_type);
+    if let Some(id) = resolved {
+        log::info!("[Cinejoy] Resolved real TMDB ID {id} for {clean_imdb} via Wikidata");
+    }
+    resolved
 }
 
 #[derive(Debug, Deserialize)]
@@ -3110,14 +3500,20 @@ struct WikipediaSummary {
     description: String,
 }
 
-async fn enrich_from_wikidata_wikipedia(client: &Client, item: &mut MediaItem) {
+async fn enrich_from_wikidata_wikipedia(
+    client: &Client,
+    item: &mut MediaItem,
+    fetch_wikipedia_summary: bool,
+) -> Option<i64> {
+    let clean_imdb = sanitize_imdb_id(&item.imdb_id)?;
     let sparql = format!(
-        "SELECT ?article ?runtime WHERE {{ \
-         ?item wdt:P345 \"{}\" . \
+        "SELECT ?article ?runtime ?tmdb_movie_id ?tmdb_tv_id WHERE {{ \
+         ?item wdt:P345 \"{clean_imdb}\" . \
          OPTIONAL {{ ?item wdt:P2047 ?runtime . }} \
+         OPTIONAL {{ ?item wdt:P4947 ?tmdb_movie_id . }} \
+         OPTIONAL {{ ?item wdt:P4983 ?tmdb_tv_id . }} \
          OPTIONAL {{ ?article schema:about ?item ; schema:isPartOf <https://en.wikipedia.org/> . }} \
-         }} LIMIT 1",
-        item.imdb_id
+         }} LIMIT 10"
     );
     let url = format!(
         "https://query.wikidata.org/sparql?format=json&query={}",
@@ -3127,52 +3523,92 @@ async fn enrich_from_wikidata_wikipedia(client: &Client, item: &mut MediaItem) {
     let resp = match client
         .get(&url)
         .header("Accept", "application/sparql-results+json")
+        .header("User-Agent", USER_AGENT)
         .send()
         .await
     {
         Ok(r) => r,
         Err(err) => {
             log::warn!("[Wikidata] Request failed for {url}: {err}");
-            return;
+            return None;
         }
     };
     if !resp.status().is_success() {
         log::warn!("[Wikidata] HTTP {} for {url}", resp.status());
-        return;
+        return None;
     }
-    let parsed = match resp.json::<WikidataSparqlResponse>().await {
-        Ok(p) => p,
+    let json: serde_json::Value = match resp.json().await {
+        Ok(v) => v,
         Err(err) => {
             log::warn!("[Wikidata] JSON parse error for {url}: {err}");
-            return;
+            return None;
         }
     };
-    let Some(binding) = parsed.results.bindings.into_iter().next() else {
-        return;
-    };
-
-    if item.runtime <= 0
-        && let Some(rt) = binding.runtime
-        && let Ok(mins) = rt.value.parse::<f64>()
+    let mt = if item.media_type.trim().eq_ignore_ascii_case("tv")
+        || item.category() == MediaCategory::WebSeries
     {
-        item.runtime = mins.round() as i64;
+        "tv"
+    } else {
+        "movie"
+    };
+    let resolved_tmdb_id = parse_wikidata_tmdb_id(&json, mt);
+    if let Some(id) = resolved_tmdb_id {
+        log::info!(
+            "[Cinejoy] Resolved real TMDB ID {id} for \"{}\" ({clean_imdb}) via Wikidata",
+            item.title
+        );
     }
 
-    if let Some(article) = binding.article
-        && let Some(wiki_slug) = article.value.rsplit('/').next()
-    {
-        let summary_url = format!("https://en.wikipedia.org/api/rest_v1/page/summary/{wiki_slug}");
-        if let Ok(sum) = get_json_with_retry::<WikipediaSummary>(client, &summary_url, 1).await {
-            if (item.overview.is_empty() || item.overview.starts_with("Starring:"))
-                && !sum.extract.is_empty()
-            {
-                item.overview = sum.extract;
+    let bindings = json
+        .get("results")
+        .and_then(|r| r.get("bindings"))
+        .and_then(|b| b.as_array());
+    if let Some(rows) = bindings {
+        if item.runtime <= 0 {
+            for row in rows {
+                if let Some(rt) = row
+                    .get("runtime")
+                    .and_then(|v| v.get("value"))
+                    .and_then(|v| v.as_str())
+                    && let Ok(mins) = rt.parse::<f64>()
+                {
+                    item.runtime = mins.round() as i64;
+                    break;
+                }
             }
-            if item.tagline.is_empty() && !sum.description.is_empty() {
-                item.tagline = sum.description;
+        }
+        if fetch_wikipedia_summary {
+            let wiki_slug = rows.iter().find_map(|row| {
+                row.get("article")
+                    .and_then(|v| v.get("value"))
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| s.rsplit('/').next())
+            });
+            if let Some(slug) = wiki_slug {
+                let summary_url =
+                    format!("https://en.wikipedia.org/api/rest_v1/page/summary/{slug}");
+                if let Ok(sum) =
+                    get_json_with_retry::<WikipediaSummary>(client, &summary_url, 1).await
+                {
+                    if (item.overview.is_empty() || item.overview.starts_with("Starring:"))
+                        && !sum.extract.is_empty()
+                    {
+                        item.overview = sum.extract;
+                    }
+                    if item.tagline.is_empty() && !sum.description.is_empty() {
+                        item.tagline = sum.description;
+                    }
+                }
             }
         }
     }
+
+    resolved_tmdb_id
+}
+
+#[derive(Debug, Deserialize)]
+struct WikidataValue {
+    value: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -4253,5 +4689,336 @@ mod tests {
             "https://static.tvmaze.com/uploads/images/medium_portrait/1.jpg"
         );
         assert_eq!(upgrade_http_to_https(""), "");
+    }
+
+    #[test]
+    fn cinejoy_slug_and_year_extraction_match_live_urls() {
+        assert_eq!(slugify_cinejoy_title("Extraction"), "extraction");
+        assert_eq!(
+            slugify_cinejoy_title("Spider-Man: Across the Spider-Verse"),
+            "spider-man-across-the-spider-verse"
+        );
+        assert_eq!(
+            slugify_cinejoy_title("The Lord of the Rings: The Rings of Power"),
+            "the-lord-of-the-rings-the-rings-of-power"
+        );
+        assert_eq!(slugify_cinejoy_title("12 12 12"), "12-12-12");
+        assert_eq!(
+            slugify_cinejoy_title("Chor Nikal Ke Bhaga 2"),
+            "chor-nikal-ke-bhaga-2"
+        );
+        assert_eq!(slugify_cinejoy_title("Schindler's List"), "schindlers-list");
+        assert_eq!(
+            slugify_cinejoy_title("Schindler\u{2019}s List"),
+            "schindlers-list"
+        );
+        assert_eq!(extract_four_digit_year("2020-04-24"), Some("2020"));
+        assert_eq!(extract_four_digit_year("2026"), Some("2026"));
+        assert_eq!(extract_four_digit_year("TBA"), None);
+        assert_eq!(extract_four_digit_year(""), None);
+    }
+
+    #[test]
+    fn cinejoy_url_builder_handles_real_synthetic_series_and_fallbacks() {
+        let extraction = MediaItem {
+            tmdb_id: 545609,
+            media_type: "movie".into(),
+            title: "Extraction".into(),
+            release_year: "2020-04-24".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            build_cinejoy_url(&extraction, Some(545609)),
+            "https://cinejoy.pk/movie/545609-extraction-2020"
+        );
+
+        let synthetic_extraction = MediaItem {
+            tmdb_id: 100545609,
+            media_type: "movie".into(),
+            title: "Extraction".into(),
+            release_year: "2020".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            build_cinejoy_url(&synthetic_extraction, Some(545609)),
+            "https://cinejoy.pk/movie/545609-extraction-2020"
+        );
+        // Never leak synthetic ID when real_tmdb_id is unknown
+        assert_eq!(
+            build_cinejoy_url(&synthetic_extraction, None),
+            "https://cinejoy.pk/"
+        );
+        // Stored item.tmdb_id remains synthetic and untouched
+        assert_eq!(synthetic_extraction.tmdb_id, 100545609);
+
+        let raised = MediaItem {
+            tmdb_id: 100999999,
+            media_type: "tv".into(),
+            title: "Raised by Wolves".into(),
+            release_year: "2020".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            build_cinejoy_url(&raised, Some(85723)),
+            "https://cinejoy.pk/series/85723-raised-by-wolves-2020"
+        );
+
+        let missing_year = MediaItem {
+            tmdb_id: 545609,
+            media_type: "movie".into(),
+            title: "Extraction".into(),
+            release_year: String::new(),
+            ..Default::default()
+        };
+        assert_eq!(
+            build_cinejoy_url(&missing_year, Some(545609)),
+            "https://cinejoy.pk/"
+        );
+    }
+
+    #[test]
+    fn fallback_providers_update_only_cinejoy_link() {
+        let movie = MediaItem {
+            tmdb_id: 100545609,
+            media_type: "movie".into(),
+            title: "Extraction".into(),
+            release_year: "2020".into(),
+            imdb_id: "tt8936646".into(),
+            ..Default::default()
+        };
+        let prov = build_fallback_providers_with_tmdb_id(&movie, "us", Some(545609));
+        let find_link = |name: &str| {
+            prov.flatrate
+                .iter()
+                .find(|p| p.provider_name == name)
+                .map(|p| p.link.as_str())
+                .unwrap()
+        };
+        assert_eq!(find_link("Net11"), "https://netmirror.app/?s=Extraction");
+        assert_eq!(find_link("Vidbox"), "https://vidbox.to/search?q=Extraction");
+        assert_eq!(
+            find_link("Cinejoy"),
+            "https://cinejoy.pk/movie/545609-extraction-2020"
+        );
+        assert_eq!(find_link("IMDb"), "https://www.imdb.com/title/tt8936646/");
+        assert_eq!(
+            find_link("Rotten Tomatoes"),
+            "https://www.rottentomatoes.com/search?search=Extraction"
+        );
+
+        let anime = MediaItem {
+            tmdb_id: 100001,
+            media_type: "tv".into(),
+            is_anime: true,
+            title: "Frieren".into(),
+            release_year: "2023".into(),
+            ..Default::default()
+        };
+        let anime_prov = build_fallback_providers_with_tmdb_id(&anime, "us", Some(209867));
+        assert!(
+            anime_prov
+                .flatrate
+                .iter()
+                .any(|p| p.provider_name == "Anikoto" && p.link == "https://anikoto.to/filter?keyword=Frieren")
+        );
+        assert!(
+            anime_prov
+                .flatrate
+                .iter()
+                .any(|p| p.provider_name == "AniWatch" && p.link == "https://aniwatchtv.to/search?keyword=Frieren")
+        );
+        assert!(!anime_prov.flatrate.iter().any(|p| p.provider_name == "Cinejoy"));
+    }
+
+    #[test]
+    fn wikidata_tmdb_id_parser_handles_movie_tv_and_invalid_ids() {
+        let multi_row_json: serde_json::Value = serde_json::from_str(
+            r#"{
+                "results": {
+                    "bindings": [
+                        {
+                            "article": { "value": "https://en.wikipedia.org/wiki/Extraction_(2020_film)" }
+                        },
+                        {
+                            "tmdb_movie_id": { "type": "literal", "value": "545609" },
+                            "tmdb_tv_id": { "type": "literal", "value": "85723" }
+                        }
+                    ]
+                }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(parse_wikidata_tmdb_id(&multi_row_json, "movie"), Some(545609));
+        assert_eq!(parse_wikidata_tmdb_id(&multi_row_json, "tv"), Some(85723));
+
+        let num_json: serde_json::Value = serde_json::from_str(
+            r#"{
+                "results": {
+                    "bindings": [
+                        { "tmdb_movie_id": { "value": 545609 } }
+                    ]
+                }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(parse_wikidata_tmdb_id(&num_json, "movie"), Some(545609));
+
+        let bad_json: serde_json::Value = serde_json::from_str(
+            r#"{
+                "results": {
+                    "bindings": [
+                        {
+                            "tmdb_movie_id": { "value": "100545609" },
+                            "tmdb_tv_id": { "value": "0" }
+                        },
+                        {
+                            "tmdb_movie_id": { "value": "-42" },
+                            "tmdb_tv_id": { "value": "not-a-number" }
+                        }
+                    ]
+                }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(parse_wikidata_tmdb_id(&bad_json, "movie"), None);
+        assert_eq!(parse_wikidata_tmdb_id(&bad_json, "tv"), None);
+    }
+
+    #[test]
+    fn extraction_zero_tmdb_id_and_merge_preserve_resolved_tmdb_id() {
+        let mut item = MediaItem {
+            tmdb_id: 0,
+            media_type: "movie".into(),
+            title: "Extraction".into(),
+            imdb_id: "tt8936646".into(),
+            release_year: "2020".into(),
+            resolved_tmdb_id: Some(545609),
+            ..Default::default()
+        };
+        assert_eq!(
+            build_cinejoy_url(&item, item.resolved_tmdb_id),
+            "https://cinejoy.pk/movie/545609-extraction-2020"
+        );
+        assert_eq!(item.tmdb_id, 0);
+
+        // Merging an incoming item with resolved_tmdb_id = None must not erase Some(545609)
+        let incoming = MediaItem {
+            tmdb_id: 0,
+            media_type: "movie".into(),
+            title: "Extraction".into(),
+            imdb_id: "tt8936646".into(),
+            release_year: "2020".into(),
+            resolved_tmdb_id: None,
+            ..Default::default()
+        };
+        merge_media_item_fields(&mut item, &incoming);
+        assert_eq!(item.resolved_tmdb_id, Some(545609));
+
+        // hero_backdrop_url must not be cleared when merged with None
+        item.hero_backdrop_url =
+            Some("https://images.metahub.space/background/medium/tt8936646/img".into());
+        merge_media_item_fields(&mut item, &incoming);
+        assert_eq!(
+            item.hero_backdrop_url.as_deref(),
+            Some("https://images.metahub.space/background/medium/tt8936646/img")
+        );
+
+        // apply_resolved_cinejoy_url updates ONLY Cinejoy
+        let mut prov = build_fallback_providers(&item, "us");
+        assert_eq!(
+            prov.flatrate
+                .iter()
+                .find(|p| p.provider_name == "Cinejoy")
+                .unwrap()
+                .link,
+            "https://cinejoy.pk/movie/545609-extraction-2020"
+        );
+        assert_eq!(
+            prov.flatrate
+                .iter()
+                .find(|p| p.provider_name == "Net11")
+                .unwrap()
+                .link,
+            "https://netmirror.app/?s=Extraction"
+        );
+        item.resolved_tmdb_id = Some(545609);
+        apply_resolved_cinejoy_url(&mut prov, &item);
+        assert_eq!(
+            prov.flatrate
+                .iter()
+                .find(|p| p.provider_name == "Cinejoy")
+                .unwrap()
+                .link,
+            "https://cinejoy.pk/movie/545609-extraction-2020"
+        );
+        assert_eq!(
+            prov.flatrate
+                .iter()
+                .find(|p| p.provider_name == "Vidbox")
+                .unwrap()
+                .link,
+            "https://vidbox.to/search?q=Extraction"
+        );
+    }
+
+    #[test]
+    fn fallback_providers_place_cinejoy_first_for_movies_and_series() {
+        let movie = MediaItem {
+            tmdb_id: 100545609,
+            media_type: "movie".into(),
+            title: "Extraction".into(),
+            release_year: "2020".into(),
+            resolved_tmdb_id: Some(545609),
+            ..Default::default()
+        };
+        let movie_prov = build_fallback_providers(&movie, "us");
+        let movie_names: Vec<&str> = movie_prov
+            .flatrate
+            .iter()
+            .take(3)
+            .map(|p| p.provider_name.as_str())
+            .collect();
+        assert_eq!(movie_names, vec!["Cinejoy", "Net11", "Vidbox"]);
+        assert_eq!(
+            movie_prov.flatrate[0].link,
+            "https://cinejoy.pk/movie/545609-extraction-2020"
+        );
+
+        let series = MediaItem {
+            tmdb_id: 10085723,
+            media_type: "tv".into(),
+            title: "Raised by Wolves".into(),
+            release_year: "2020".into(),
+            resolved_tmdb_id: Some(85723),
+            ..Default::default()
+        };
+        let series_prov = build_fallback_providers(&series, "us");
+        let series_names: Vec<&str> = series_prov
+            .flatrate
+            .iter()
+            .take(3)
+            .map(|p| p.provider_name.as_str())
+            .collect();
+        assert_eq!(series_names, vec!["Cinejoy", "Net11", "Vidbox"]);
+        assert_eq!(
+            series_prov.flatrate[0].link,
+            "https://cinejoy.pk/series/85723-raised-by-wolves-2020"
+        );
+
+        let anime = MediaItem {
+            title: "Frieren".into(),
+            media_type: "tv".into(),
+            is_anime: true,
+            ..Default::default()
+        };
+        let anime_prov = build_fallback_providers(&anime, "us");
+        let anime_names: Vec<&str> = anime_prov
+            .flatrate
+            .iter()
+            .take(2)
+            .map(|p| p.provider_name.as_str())
+            .collect();
+        assert_eq!(anime_names, vec!["Anikoto", "AniWatch"]);
+        assert!(!anime_prov.flatrate.iter().any(|p| p.provider_name == "Cinejoy"));
     }
 }

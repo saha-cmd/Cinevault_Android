@@ -867,6 +867,57 @@ impl CineVaultApp {
         let status_index = self.status_index.clone();
         let tx = self.event_tx.clone();
 
+        // Pre-resolve Cinejoy's real TMDB ID concurrently so tapping Cinejoy shortly after
+        // opening Details does not get blocked behind slower WikidataCast / Wikipedia calls.
+        if !crate::models::is_real_tmdb_id(item.tmdb_id)
+            && item.resolved_tmdb_id.is_none()
+            && matches!(item.category(), MediaCategory::Movie | MediaCategory::WebSeries)
+            && !item.imdb_id.trim().is_empty()
+        {
+            let c = client.clone();
+            let s = settings.clone();
+            let tx_cj = tx.clone();
+            let ctx_cj = egui_ctx.clone();
+            let cj_item = item.clone();
+            self.rt.spawn(async move {
+                let mut resolved = media_service::resolve_real_tmdb_id_via_wikidata(
+                    &c,
+                    &cj_item.imdb_id,
+                    &cj_item.media_type,
+                )
+                .await;
+                if resolved.is_none() && !s.tmdb_api_key.trim().is_empty() {
+                    resolved = tokio::time::timeout(
+                        Duration::from_secs(4),
+                        crate::tmdb::find_tmdb_id_by_imdb(
+                            &c,
+                            s.tmdb_api_key.trim(),
+                            &cj_item.imdb_id,
+                            &cj_item.media_type,
+                        ),
+                    )
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .flatten();
+                }
+                if let Some(real_id) = resolved {
+                    let url = media_service::build_cinejoy_url(&cj_item, Some(real_id));
+                    let _ = tx_cj.send(AppEvent::CinejoyLinkResolved {
+                        imdb_id: cj_item.imdb_id,
+                        tmdb_id: cj_item.tmdb_id,
+                        media_type: cj_item.media_type,
+                        real_tmdb_id: Some(real_id),
+                        url,
+                        open_after_resolve: false,
+                    });
+                    if let Some(ctx) = &ctx_cj {
+                        ctx.request_repaint();
+                    }
+                }
+            });
+        }
+
         self.rt.spawn(async move {
             let (enriched, providers) =
                 media_service::fetch_full_details(&client, &db, &settings, &item).await;
@@ -1556,11 +1607,86 @@ impl CineVaultApp {
                         }
                     }
                 }
-                AppEvent::DetailsLoaded { item, providers } => {
+                AppEvent::DetailsLoaded { item, mut providers } => {
                     if let Some(det) = &mut self.details
-                        && (det.item.tmdb_id == item.tmdb_id || det.item.title == item.title)
+                        && (det.item.tmdb_id == item.tmdb_id
+                            || (!det.item.imdb_id.is_empty()
+                                && det.item.imdb_id == item.imdb_id)
+                            || det.item.title == item.title)
                     {
-                        det.apply_enriched(*item, providers);
+                        let mut enriched = *item;
+                        if enriched
+                            .resolved_tmdb_id
+                            .is_none_or(|id| !crate::models::is_real_tmdb_id(id))
+                            && let Some(prev_id) = det.item.resolved_tmdb_id
+                            && crate::models::is_real_tmdb_id(prev_id)
+                        {
+                            enriched.resolved_tmdb_id = Some(prev_id);
+                        }
+                        if enriched
+                            .hero_backdrop_url
+                            .as_deref()
+                            .map(str::trim)
+                            .unwrap_or("")
+                            .is_empty()
+                            && let Some(prev_bg) = det.item.hero_backdrop_url.clone()
+                        {
+                            enriched.hero_backdrop_url = Some(prev_bg);
+                        }
+                        media_service::apply_resolved_cinejoy_url(&mut providers, &enriched);
+                        det.apply_enriched(enriched, providers);
+                    }
+                }
+                AppEvent::CinejoyLinkResolved {
+                    imdb_id,
+                    tmdb_id,
+                    media_type,
+                    real_tmdb_id,
+                    url,
+                    open_after_resolve,
+                } => {
+                    let mut final_url = url;
+                    let mut log_title = String::new();
+                    let mut log_year = String::new();
+                    let mut log_imdb = imdb_id.clone();
+                    let mut log_stored = tmdb_id;
+                    let mut log_resolved = real_tmdb_id;
+                    if let Some(det) = &mut self.details {
+                        let matches_open = (!imdb_id.is_empty() && det.item.imdb_id == imdb_id)
+                            || (det.item.tmdb_id == tmdb_id
+                                && det.item.media_type == media_type);
+                        if matches_open {
+                            if let Some(id) = real_tmdb_id
+                                && crate::models::is_real_tmdb_id(id)
+                            {
+                                det.item.resolved_tmdb_id = Some(id);
+                            }
+                            media_service::apply_resolved_cinejoy_url(
+                                &mut det.providers,
+                                &det.item,
+                            );
+                            final_url = media_service::build_cinejoy_url(
+                                &det.item,
+                                det.item.resolved_tmdb_id,
+                            );
+                            log_title = det.item.title.clone();
+                            log_year = det.item.release_year.clone();
+                            log_imdb = det.item.imdb_id.clone();
+                            log_stored = det.item.tmdb_id;
+                            log_resolved = det.item.resolved_tmdb_id;
+                        }
+                    }
+                    if open_after_resolve {
+                        log::info!(
+                            "[Cinejoy] Opening URL: {} | title=\"{}\" year=\"{}\" imdb=\"{}\" stored_tmdb={} resolved_tmdb={:?}",
+                            final_url,
+                            log_title,
+                            log_year,
+                            log_imdb,
+                            log_stored,
+                            log_resolved
+                        );
+                        android_bridge::open_external_url(&final_url);
                     }
                 }
                 AppEvent::DetailsFailed { error } => {
@@ -2655,6 +2781,89 @@ impl eframe::App for CineVaultApp {
                                                 });
                                                 ctx_clone.request_repaint();
                                             });
+                                        }
+                                    }
+                                    DetailsAction::OpenCinejoy => {
+                                        if let Some(det) = &mut self.details {
+                                            let url = media_service::build_cinejoy_url(
+                                                &det.item,
+                                                det.item.resolved_tmdb_id,
+                                            );
+                                            if url != "https://cinejoy.pk/" {
+                                                media_service::apply_resolved_cinejoy_url(
+                                                    &mut det.providers,
+                                                    &det.item,
+                                                );
+                                                log::info!(
+                                                    "[Cinejoy] Opening URL: {} | title=\"{}\" year=\"{}\" imdb=\"{}\" stored_tmdb={} resolved_tmdb={:?}",
+                                                    url,
+                                                    det.item.title,
+                                                    det.item.release_year,
+                                                    det.item.imdb_id,
+                                                    det.item.tmdb_id,
+                                                    det.item.resolved_tmdb_id
+                                                );
+                                                android_bridge::open_external_url(&url);
+                                            } else if !det.item.imdb_id.trim().is_empty() {
+                                                let cj_item = det.item.clone();
+                                                let c = self.client.clone();
+                                                let s = self.settings.clone();
+                                                let tx_cj = self.event_tx.clone();
+                                                let ctx_cj = ctx.clone();
+                                                self.show_toast("Resolving Cinejoy link...", false);
+                                                self.rt.spawn(async move {
+                                                    let mut resolved =
+                                                        media_service::resolve_real_tmdb_id_via_wikidata(
+                                                            &c,
+                                                            &cj_item.imdb_id,
+                                                            &cj_item.media_type,
+                                                        )
+                                                        .await;
+                                                    if resolved.is_none()
+                                                        && !s.tmdb_api_key.trim().is_empty()
+                                                    {
+                                                        resolved = tokio::time::timeout(
+                                                            Duration::from_secs(4),
+                                                            crate::tmdb::find_tmdb_id_by_imdb(
+                                                                &c,
+                                                                s.tmdb_api_key.trim(),
+                                                                &cj_item.imdb_id,
+                                                                &cj_item.media_type,
+                                                            ),
+                                                        )
+                                                        .await
+                                                        .ok()
+                                                        .and_then(Result::ok)
+                                                        .flatten();
+                                                    }
+                                                    let final_url =
+                                                        media_service::build_cinejoy_url(
+                                                            &cj_item, resolved,
+                                                        );
+                                                    let _ = tx_cj.send(
+                                                        AppEvent::CinejoyLinkResolved {
+                                                            imdb_id: cj_item.imdb_id,
+                                                            tmdb_id: cj_item.tmdb_id,
+                                                            media_type: cj_item.media_type,
+                                                            real_tmdb_id: resolved,
+                                                            url: final_url,
+                                                            open_after_resolve: true,
+                                                        },
+                                                    );
+                                                    ctx_cj.request_repaint();
+                                                });
+                                            } else {
+                                                log::info!(
+                                                    "[Cinejoy] Opening URL: {} | title=\"{}\" year=\"{}\" imdb=\"{}\" stored_tmdb={} resolved_tmdb={:?}",
+                                                    url,
+                                                    det.item.title,
+                                                    det.item.release_year,
+                                                    det.item.imdb_id,
+                                                    det.item.tmdb_id,
+                                                    det.item.resolved_tmdb_id
+                                                );
+                                                android_bridge::open_external_url(&url);
+                                            }
                                         }
                                     }
                                     DetailsAction::CopyTitle(title) => {

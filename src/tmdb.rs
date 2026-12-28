@@ -289,6 +289,177 @@ struct TmdbProviderEntry {
     logo_path: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct TmdbFindResponse {
+    #[serde(default)]
+    movie_results: Vec<TmdbFindItem>,
+    #[serde(default)]
+    tv_results: Vec<TmdbFindItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TmdbFindItem {
+    id: i64,
+}
+
+/// Resolve a real numeric TMDB ID from an IMDb ID via `/3/find/{imdb_id}`.
+pub async fn find_tmdb_id_by_imdb(
+    client: &Client,
+    api_key: &str,
+    imdb_id: &str,
+    media_type: &str,
+) -> Result<Option<i64>, reqwest::Error> {
+    let trimmed_imdb = imdb_id.trim();
+    let trimmed_key = api_key.trim();
+    if trimmed_imdb.is_empty() || trimmed_key.is_empty() {
+        return Ok(None);
+    }
+    let resp = client
+        .get(format!("{TMDB_BASE}/find/{trimmed_imdb}"))
+        .query(&[("api_key", trimmed_key), ("external_source", "imdb_id")])
+        .send()
+        .await?;
+    if !resp.status().is_success() {
+        return Ok(None);
+    }
+    let body: TmdbFindResponse = resp.json().await?;
+    let candidate = if media_type.trim().eq_ignore_ascii_case("tv") {
+        body.tv_results.first().map(|r| r.id)
+    } else {
+        body.movie_results.first().map(|r| r.id)
+    };
+    Ok(candidate.filter(|&id| crate::models::is_real_tmdb_id(id)))
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TmdbBackdropImage {
+    #[serde(default)]
+    pub file_path: String,
+    #[serde(default)]
+    pub aspect_ratio: f64,
+    #[serde(default)]
+    pub iso_639_1: Option<String>,
+    #[serde(default)]
+    pub vote_count: i64,
+    #[serde(default)]
+    pub vote_average: f64,
+    #[serde(default)]
+    pub width: i64,
+}
+
+#[derive(Debug, Deserialize)]
+struct TmdbImagesResponse {
+    #[serde(default)]
+    backdrops: Vec<TmdbBackdropImage>,
+}
+
+/// Select the best clean 16:9 backdrop from TMDB `/images`, strongly prioritizing
+/// textless (`iso_639_1 == None`) landscape frames close to `16:9` (`1.778`).
+pub fn select_best_tmdb_backdrop(backdrops: &[TmdbBackdropImage]) -> Option<String> {
+    let best = backdrops
+        .iter()
+        .filter(|b| {
+            !b.file_path.trim().is_empty()
+                && b.aspect_ratio.is_finite()
+                && b.aspect_ratio >= 1.45
+                && b.aspect_ratio <= 2.15
+        })
+        .max_by_key(|b| {
+            let is_textless = b
+                .iso_639_1
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty();
+            let diff = (b.aspect_ratio - (16.0 / 9.0)).abs();
+            let near_16_9 = diff <= 0.08;
+            let closeness = (-(diff * 1000.0).round()) as i64;
+            (
+                u8::from(is_textless),
+                u8::from(near_16_9),
+                b.vote_count,
+                (b.vote_average * 100.0).round() as i64,
+                b.width,
+                closeness,
+            )
+        })?;
+    Some(format!("{TMDB_IMG_BACKDROP}{}", best.file_path.trim()))
+}
+
+/// Fetch the best clean (preferably textless) 16:9 backdrop from TMDB `/images`.
+pub async fn fetch_best_clean_backdrop(
+    client: &Client,
+    api_key: &str,
+    tmdb_id: i64,
+    media_type: &str,
+) -> Result<Option<String>, reqwest::Error> {
+    let trimmed_key = api_key.trim();
+    if trimmed_key.is_empty() || !crate::models::is_real_tmdb_id(tmdb_id) {
+        return Ok(None);
+    }
+    let kind = if media_type.trim().eq_ignore_ascii_case("tv") {
+        "tv"
+    } else {
+        "movie"
+    };
+    let resp = client
+        .get(format!("{TMDB_BASE}/{kind}/{tmdb_id}/images"))
+        .query(&[
+            ("api_key", trimmed_key),
+            ("include_image_language", "null,en"),
+        ])
+        .timeout(std::time::Duration::from_secs(5))
+        .send()
+        .await?;
+    if !resp.status().is_success() {
+        return Ok(None);
+    }
+    let body: TmdbImagesResponse = resp.json().await?;
+    Ok(select_best_tmdb_backdrop(&body.backdrops))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn select_best_tmdb_backdrop_prefers_textless_landscape_over_english() {
+        let backdrops = vec![
+            // Portrait image must be rejected
+            TmdbBackdropImage {
+                file_path: "/portrait.jpg".into(),
+                aspect_ratio: 0.67,
+                iso_639_1: None,
+                vote_count: 999,
+                vote_average: 10.0,
+                width: 1000,
+            },
+            // English text banner with slightly higher votes
+            TmdbBackdropImage {
+                file_path: "/en_text.jpg".into(),
+                aspect_ratio: 1.778,
+                iso_639_1: Some("en".into()),
+                vote_count: 500,
+                vote_average: 9.0,
+                width: 1920,
+            },
+            // Textless 16:9 backdrop must win
+            TmdbBackdropImage {
+                file_path: "/clean_16_9.jpg".into(),
+                aspect_ratio: 1.778,
+                iso_639_1: None,
+                vote_count: 120,
+                vote_average: 8.5,
+                width: 1920,
+            },
+        ];
+        assert_eq!(
+            select_best_tmdb_backdrop(&backdrops),
+            Some("https://image.tmdb.org/t/p/w1280/clean_16_9.jpg".to_string())
+        );
+    }
+}
+
 /// Discover trending/filtered items using a user-supplied TMDB API key.
 pub async fn discover_tmdb(
     client: &Client,

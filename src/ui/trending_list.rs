@@ -441,21 +441,20 @@ fn render_trending_list_card(
                 let poster_size = Vec2::new(90.0, 135.0);
                 let (poster_rect, poster_resp) =
                     ui.allocate_exact_size(poster_size, Sense::click());
-                let painter = ui.painter_at(poster_rect);
                 let poster_round = CornerRadius::same(10);
-                theme::paint_placeholder_gradient(&painter, poster_rect, poster_round);
-
                 if let Some((tex_id, tex_size)) =
                     image_cache.get_or_request_sized(&item.poster_path, rt, client, tx, ui.ctx())
                 {
-                    theme::paint_image_aspect_fill(
-                        &painter,
+                    theme::paint_rounded_image_aspect_fill(
+                        ui,
                         poster_rect,
+                        poster_round,
                         tex_id,
                         tex_size,
-                        Color32::WHITE,
                     );
                 } else {
+                    let painter = ui.painter_at(poster_rect);
+                    theme::paint_placeholder_gradient(&painter, poster_rect, poster_round);
                     let initials: String = item
                         .title
                         .split_whitespace()

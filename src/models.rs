@@ -457,6 +457,14 @@ pub struct MediaItem {
     pub origin_countries: Vec<String>,
     pub jikan_id: Option<i64>,
     pub anilist_id: Option<i64>,
+    /// Transient real TMDB ID resolved for external links (e.g. Cinejoy).
+    /// Never persisted to SQLite or ExportEnvelope v2, and never mutates `tmdb_id`.
+    #[serde(default, skip)]
+    pub resolved_tmdb_id: Option<i64>,
+    /// Transient clean 16:9 hero backdrop URL resolved for the Details banner.
+    /// Never persisted to SQLite or ExportEnvelope v2.
+    #[serde(default, skip)]
+    pub hero_backdrop_url: Option<String>,
 }
 
 impl MediaItem {
@@ -746,6 +754,8 @@ impl LibraryEntry {
             origin_countries: Vec::new(),
             jikan_id: None,
             anilist_id: None,
+            resolved_tmdb_id: None,
+            hero_backdrop_url: None,
         }
     }
 }
@@ -857,6 +867,14 @@ pub enum AppEvent {
         name_key: String,
         imdb_id: Option<String>,
         url: String,
+    },
+    CinejoyLinkResolved {
+        imdb_id: String,
+        tmdb_id: i64,
+        media_type: String,
+        real_tmdb_id: Option<i64>,
+        url: String,
+        open_after_resolve: bool,
     },
     ImageDecoded {
         url: String,

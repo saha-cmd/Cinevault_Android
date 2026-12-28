@@ -11,10 +11,88 @@ use crate::ui::poster_card;
 use crate::ui::theme;
 
 const PAD_X: f32 = 14.0;
-const POSTER_W: f32 = 104.0;
-const POSTER_H: f32 = 156.0;
 const INPUT_BG: Color32 = Color32::from_rgb(12, 15, 22); // #0C0F16
 const SYNOPSIS_COLLAPSE_CHARS: usize = 220;
+
+/// Orientation-aware backdrop rendering mode for the Details 16:9 hero banner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeroBackdropMode {
+    LandscapeFill,
+    PanoramicFitWithAmbient,
+    PortraitAmbientBlur,
+}
+
+/// Classify a decoded texture's aspect ratio into one of the three hero backdrop modes.
+pub fn classify_hero_backdrop_mode(tex_size: Vec2) -> HeroBackdropMode {
+    if !tex_size.x.is_finite()
+        || !tex_size.y.is_finite()
+        || tex_size.x <= 0.0
+        || tex_size.y <= 0.0
+    {
+        return HeroBackdropMode::PortraitAmbientBlur;
+    }
+    let ratio = tex_size.x / tex_size.y;
+    if ratio > 2.25 {
+        HeroBackdropMode::PanoramicFitWithAmbient
+    } else if ratio >= 1.35 {
+        HeroBackdropMode::LandscapeFill
+    } else {
+        HeroBackdropMode::PortraitAmbientBlur
+    }
+}
+
+/// Computed Option A hero geometry (16:9 banner + overlapping 2:3 poster + right header block).
+#[derive(Debug, Clone, Copy)]
+pub struct HeroLayoutMetrics {
+    pub banner_rect: Rect,
+    pub poster_rect: Rect,
+    pub info_origin: Pos2,
+    pub info_w: f32,
+}
+
+/// Compute Option 1 right-column vertical alignment relative to `poster_rect`.
+/// Returns `(col_top, btn_top, btn_bottom)`.
+/// - When `top_stack_h + 8.0 + btn_h <= poster_rect.height()`, `btn_bottom == poster_rect.max.y`.
+/// - Otherwise, `btn_top == poster_rect.min.y + top_stack_h + 8.0` to avoid overlapping text.
+pub fn compute_option1_right_column_layout(
+    poster_rect: Rect,
+    top_stack_h: f32,
+    btn_h: f32,
+) -> (f32, f32, f32) {
+    let min_btn_gap = 8.0;
+    let col_top = poster_rect.min.y;
+    let top_stack_bottom = col_top + top_stack_h.max(0.0);
+    let btn_top = (poster_rect.max.y - btn_h).max(top_stack_bottom + min_btn_gap);
+    let btn_bottom = btn_top + btn_h;
+    (col_top, btn_top, btn_bottom)
+}
+
+/// Compute Option A overlapping-poster hero metrics with Option 1 top/bottom flush right column.
+pub fn compute_hero_layout_metrics(origin: Pos2, avail_w: f32, top_pad: f32) -> HeroLayoutMetrics {
+    let visible_16_9 = (avail_w * 9.0 / 16.0).round().clamp(195.0, 255.0);
+    let banner_h = visible_16_9 + (top_pad * 0.45).round();
+    let banner_rect = Rect::from_min_size(origin, Vec2::new(avail_w, banner_h));
+
+    let poster_w = (avail_w * 0.265).round().clamp(100.0, 118.0);
+    let poster_h = (poster_w * 1.5).round();
+    let poster_overlap = (poster_h * 0.34).round();
+    let poster_top = banner_rect.max.y - poster_overlap;
+    let poster_rect = Rect::from_min_size(
+        Pos2::new(origin.x + PAD_X, poster_top),
+        Vec2::new(poster_w, poster_h),
+    );
+
+    let info_x = poster_rect.max.x + 14.0;
+    let info_w = (avail_w - (info_x - origin.x) - PAD_X).max(120.0);
+    // Option 1: right column starts flush with the top of the overlapping poster.
+    let info_y = poster_rect.min.y;
+    HeroLayoutMetrics {
+        banner_rect,
+        poster_rect,
+        info_origin: Pos2::new(info_x, info_y),
+        info_w,
+    }
+}
 
 pub struct DetailsState {
     pub item: MediaItem,
@@ -122,6 +200,7 @@ pub enum DetailsAction {
     Back,
     OpenDetails(MediaItem, Option<(Rect, f32)>),
     OpenCastImdb(crate::models::CastMember),
+    OpenCinejoy,
     CopyTitle(String),
     SaveEntry(LibraryEntry),
     RemoveEntry(LibraryEntry),
@@ -157,6 +236,14 @@ pub(crate) fn partition_providers(
             streaming.push(prov);
         }
     }
+    if let Some(pos) = streaming
+        .iter()
+        .position(|p| p.provider_name.eq_ignore_ascii_case("cinejoy"))
+        && pos > 0
+    {
+        let cj = streaming.remove(pos);
+        streaming.insert(0, cj);
+    }
     (streaming, references)
 }
 
@@ -173,39 +260,158 @@ pub fn render_details_view(
 ) -> Option<DetailsAction> {
     let mut action: Option<DetailsAction> = None;
     let avail_w = ui.available_width();
-    let info_w = (avail_w - PAD_X * 2.0 - POSTER_W - 14.0).max(120.0);
+    let hero_origin = ui.cursor().min;
+    let metrics = compute_hero_layout_metrics(hero_origin, avail_w, top_inset);
+    let banner_rect = metrics.banner_rect;
+    let poster_rect = metrics.poster_rect;
+    let info_w = metrics.info_w;
+    let trailer_btn_h = 33.0;
+    let has_trailer = !state.item.trailer_url.is_empty();
+    let top_stack_est_h = estimate_info_column_height(ui.painter(), &state.item, info_w);
+    let (_col_top_est, _btn_top_est, est_col_bottom) = compute_option1_right_column_layout(
+        poster_rect,
+        top_stack_est_h,
+        if has_trailer { trailer_btn_h } else { 0.0 },
+    );
+    let hero_total_h = (poster_rect.max.y.max(est_col_bottom) - hero_origin.y)
+        .max(banner_rect.height())
+        + 16.0;
 
-    // Pre-estimate right info column height so the hero container expands cleanly with zero clipping
-    let info_est_h = estimate_info_column_height(ui.painter(), &state.item, info_w);
-    let content_h = POSTER_H.max(info_est_h);
-    let top_bar_clear = top_inset + 58.0;
-    let hero_h = (265.0 + top_inset).max(top_bar_clear + content_h + 14.0);
+    // 1. Cinematic Full-Bleed 16:9 Hero Stage (Option A: Overlapping Poster Layout)
+    let (_allocated_hero, _) =
+        ui.allocate_exact_size(Vec2::new(avail_w, hero_total_h), Sense::hover());
 
-    // 1. Cinematic Full-Bleed Hero Header (zero horizontal margin, flush at top under status bar)
-    let (hero_rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, hero_h), Sense::hover());
-    let bg_url = if !state.item.backdrop_path.is_empty() {
-        &state.item.backdrop_path
-    } else {
-        &state.item.poster_path
-    };
-    let backdrop_painter = ui.painter_at(hero_rect);
-    theme::paint_placeholder_gradient(&backdrop_painter, hero_rect, CornerRadius::ZERO);
-    if let Some((tex, tex_size)) =
-        image_cache.get_or_request_sized(bg_url, rt, client, tx, ui.ctx())
+    let hero_url: &str = if let Some(clean) = state
+        .item
+        .hero_backdrop_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
     {
-        theme::paint_image_aspect_fill_aligned(
-            &backdrop_painter,
-            hero_rect,
-            tex,
-            tex_size,
-            0.18,
-            Color32::WHITE,
-        );
+        clean
+    } else if !state.item.backdrop_path.trim().is_empty()
+        && state.item.backdrop_path.trim() != state.item.poster_path.trim()
+    {
+        state.item.backdrop_path.trim()
+    } else {
+        state.item.poster_path.trim()
+    };
+    let same_as_poster = !state.item.poster_path.trim().is_empty()
+        && hero_url == state.item.poster_path.trim();
+
+    let backdrop_painter = ui.painter_at(banner_rect);
+    let banner_tint_pano = Color32::from_rgba_unmultiplied(8, 10, 15, 110);
+    let banner_tint_portrait = Color32::from_rgba_unmultiplied(8, 10, 15, 95);
+
+    if let Some((tex, tex_size)) =
+        image_cache.get_or_request_sized(hero_url, rt, client, tx, ui.ctx())
+    {
+        let mode = if same_as_poster {
+            HeroBackdropMode::PortraitAmbientBlur
+        } else {
+            classify_hero_backdrop_mode(tex_size)
+        };
+        match mode {
+            HeroBackdropMode::LandscapeFill => {
+                theme::paint_image_aspect_fill_aligned(
+                    &backdrop_painter,
+                    banner_rect,
+                    tex,
+                    tex_size,
+                    0.28,
+                    Color32::WHITE,
+                );
+            }
+            HeroBackdropMode::PanoramicFitWithAmbient => {
+                if let Some((btex, bsize)) =
+                    image_cache.get_or_request_blurred(hero_url, rt, client, tx, ui.ctx())
+                {
+                    theme::paint_image_aspect_fill_aligned(
+                        &backdrop_painter,
+                        banner_rect,
+                        btex,
+                        bsize,
+                        0.5,
+                        Color32::WHITE,
+                    );
+                    backdrop_painter.rect_filled(banner_rect, CornerRadius::ZERO, banner_tint_pano);
+                } else {
+                    theme::paint_placeholder_gradient(
+                        &backdrop_painter,
+                        banner_rect,
+                        CornerRadius::ZERO,
+                    );
+                }
+                let ratio = (tex_size.x / tex_size.y.max(1.0)).max(0.01);
+                let fit_w = avail_w;
+                let fit_h = (avail_w / ratio).clamp(72.0, banner_rect.height() * 0.85);
+                let fit_cy = banner_rect.min.y + banner_rect.height() * 0.40;
+                let fit_min_y = (fit_cy - fit_h * 0.5)
+                    .clamp(banner_rect.min.y, (banner_rect.max.y - fit_h).max(banner_rect.min.y));
+                let fit_rect = Rect::from_min_size(
+                    Pos2::new(banner_rect.min.x, fit_min_y),
+                    Vec2::new(fit_w, fit_h),
+                );
+                backdrop_painter.image(
+                    tex,
+                    fit_rect,
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+                // Soft top/bottom fades blending panoramic banner into ambient wash
+                let fade_h = (fit_h * 0.22).clamp(10.0, 26.0);
+                paint_vertical_alpha_strip(
+                    &backdrop_painter,
+                    Rect::from_min_size(fit_rect.min, Vec2::new(fit_w, fade_h)),
+                    170,
+                    0,
+                );
+                paint_vertical_alpha_strip(
+                    &backdrop_painter,
+                    Rect::from_min_size(
+                        Pos2::new(fit_rect.min.x, fit_rect.max.y - fade_h),
+                        Vec2::new(fit_w, fade_h),
+                    ),
+                    0,
+                    185,
+                );
+            }
+            HeroBackdropMode::PortraitAmbientBlur => {
+                if let Some((btex, bsize)) =
+                    image_cache.get_or_request_blurred(hero_url, rt, client, tx, ui.ctx())
+                {
+                    theme::paint_image_aspect_fill_aligned(
+                        &backdrop_painter,
+                        banner_rect,
+                        btex,
+                        bsize,
+                        0.35,
+                        Color32::WHITE,
+                    );
+                    backdrop_painter.rect_filled(
+                        banner_rect,
+                        CornerRadius::ZERO,
+                        banner_tint_portrait,
+                    );
+                } else {
+                    theme::paint_placeholder_gradient(
+                        &backdrop_painter,
+                        banner_rect,
+                        CornerRadius::ZERO,
+                    );
+                }
+            }
+        }
+    } else {
+        theme::paint_placeholder_gradient(&backdrop_painter, banner_rect, CornerRadius::ZERO);
     }
-    paint_details_backdrop_scrim(&backdrop_painter, hero_rect);
+    paint_details_backdrop_scrim(&backdrop_painter, banner_rect);
 
     // Floating translucent circular Back button (clears Android status bar / cutout)
-    let back_center = Pos2::new(hero_rect.min.x + PAD_X + 18.0, hero_rect.min.y + top_inset + 28.0);
+    let back_center = Pos2::new(
+        banner_rect.min.x + PAD_X + 18.0,
+        banner_rect.min.y + top_inset + 28.0,
+    );
     let back_hit = Rect::from_center_size(back_center, Vec2::splat(42.0));
     let back_resp = ui
         .interact(back_hit, ui.scope_id().with("details_floating_back"), Sense::click())
@@ -233,22 +439,25 @@ pub fn render_details_view(
     // Subtle enriching indicator in top-right corner when loading metadata
     if state.is_loading {
         let spin_rect = Rect::from_center_size(
-            Pos2::new(hero_rect.max.x - PAD_X - 14.0, back_center.y),
+            Pos2::new(banner_rect.max.x - PAD_X - 14.0, back_center.y),
             Vec2::splat(18.0),
         );
         let mut spin_ui = ui.new_child(egui::UiBuilder::new().max_rect(spin_rect));
         spin_ui.add(egui::Spinner::new().size(15.0));
     }
 
-    // Overlapping 2:3 Poster (left) + Metadata Stack (right) bottom-aligned near hero base
-    let bottom_y = hero_rect.max.y - 12.0;
-    let poster_rect = Rect::from_min_size(
-        Pos2::new(hero_rect.min.x + PAD_X, bottom_y - POSTER_H),
-        Vec2::new(POSTER_W, POSTER_H),
-    );
+    // Subtle drop shadow behind the overlapping 2:3 poster for elevation over the banner
     let poster_rounding = CornerRadius::same(10);
-    let poster_painter = ui.painter_at(poster_rect);
-    theme::paint_placeholder_gradient(&poster_painter, poster_rect, poster_rounding);
+    let shadow_rect = Rect::from_min_max(
+        Pos2::new(poster_rect.min.x - 1.0, poster_rect.min.y + 4.0),
+        Pos2::new(poster_rect.max.x + 1.0, poster_rect.max.y + 6.0),
+    );
+    ui.painter().rect_filled(
+        shadow_rect,
+        poster_rounding,
+        Color32::from_rgba_unmultiplied(0, 0, 0, 125),
+    );
+
     let p_url = if !state.item.poster_path.is_empty() {
         &state.item.poster_path
     } else {
@@ -258,6 +467,9 @@ pub fn render_details_view(
         image_cache.get_or_request_sized(p_url, rt, client, tx, ui.ctx())
     {
         theme::paint_rounded_image_aspect_fill(ui, poster_rect, poster_rounding, ptex, ptex_size);
+    } else {
+        let poster_painter = ui.painter_at(poster_rect);
+        theme::paint_placeholder_gradient(&poster_painter, poster_rect, poster_rounding);
     }
     ui.painter().rect_stroke(
         poster_rect,
@@ -266,10 +478,13 @@ pub fn render_details_view(
         egui::StrokeKind::Inside,
     );
 
-    // Right Info Column anchored bottom-up inside the scrim for tight visual balance
+    // Right-side header block: Option 1 (top flush with poster_rect.min.y, button flush with poster_rect.max.y)
     let info_rect = Rect::from_min_max(
-        Pos2::new(poster_rect.max.x + 14.0, hero_rect.min.y + top_bar_clear),
-        Pos2::new(hero_rect.max.x - PAD_X, bottom_y),
+        Pos2::new(metrics.info_origin.x, poster_rect.min.y),
+        Pos2::new(
+            banner_rect.max.x - PAD_X,
+            poster_rect.max.y.max(est_col_bottom) + 60.0,
+        ),
     );
     let mut info_ui = ui.new_child(
         egui::UiBuilder::new()
@@ -277,44 +492,48 @@ pub fn render_details_view(
             .layout(egui::Layout::top_down(egui::Align::Min)),
     );
     info_ui.set_max_width(info_w);
-    info_ui.spacing_mut().item_spacing.y = 4.0;
+    info_ui.spacing_mut().item_spacing.y = 0.0;
 
-    // Push info stack softly toward bottom if poster is taller than text
-    let vertical_slack = (info_rect.height() - info_est_h).max(0.0);
-    if vertical_slack > 4.0 {
-        info_ui.add_space(vertical_slack);
-    }
-
-    // Uppercase category badge pill
+    // Uppercase category badge pill (top edge strictly at poster_rect.min.y)
     let cat = state.item.category();
     let (cat_bg, cat_fg) = theme::library_category_badge_colors(cat);
-    paint_compact_pill(&mut info_ui, &cat.badge_label().to_uppercase(), cat_bg, cat_bg, cat_fg, 9.5, 4);
+    paint_compact_pill(
+        &mut info_ui,
+        &cat.badge_label().to_uppercase(),
+        cat_bg,
+        cat_bg,
+        cat_fg,
+        9.5,
+        4,
+    );
+    info_ui.add_space(5.5);
 
-    // Title (crisp bold #F8FAFC, wraps cleanly up to 3 lines)
+    // Title (crisp bold #F8FAFC, wraps cleanly up to 2 lines with ellipsis)
     let mut title_job = egui::text::LayoutJob::simple(
         state.item.title.clone(),
-        egui::FontId::proportional(19.5),
+        egui::FontId::proportional(19.0),
         theme::TEXT_PRIMARY,
         info_w,
     );
     title_job.wrap = egui::text::TextWrapping {
-        max_rows: 3,
+        max_rows: 2,
         break_anywhere: false,
         overflow_character: Some('.'),
         ..Default::default()
     };
     info_ui.add(egui::Label::new(title_job).selectable(false));
 
-    // Tagline / Byline (up to 2 lines)
+    // Tagline / Byline (compact single line with ellipsis)
     if !state.item.tagline.is_empty() {
+        info_ui.add_space(2.5);
         let mut tag_job = egui::text::LayoutJob::simple(
             state.item.tagline.clone(),
-            egui::FontId::proportional(11.5),
+            egui::FontId::proportional(11.0),
             theme::TEXT_HERO_EYEBROW,
             info_w,
         );
         tag_job.wrap = egui::text::TextWrapping {
-            max_rows: 2,
+            max_rows: 1,
             break_anywhere: false,
             overflow_character: Some('.'),
             ..Default::default()
@@ -347,6 +566,7 @@ pub fn render_details_view(
         }
     }
     if !meta_tokens.is_empty() {
+        info_ui.add_space(4.5);
         info_ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
             ui.spacing_mut().item_spacing.y = 2.0;
@@ -357,7 +577,7 @@ pub fn render_details_view(
                 ui.label(
                     egui::RichText::new(tok)
                         .color(theme::TEXT_MUTED)
-                        .size(11.0),
+                        .size(11.5),
                 );
             }
         });
@@ -369,6 +589,7 @@ pub fn render_details_view(
         || !state.item.metacritic_rating.is_empty()
         || state.item.tmdb_rating > 0.0;
     if has_any_rating {
+        info_ui.add_space(5.5);
         info_ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 9.0;
             ui.spacing_mut().item_spacing.y = 3.0;
@@ -382,12 +603,12 @@ pub fn render_details_view(
                         egui::RichText::new(format!("{:.1}", state.item.imdb_rating))
                             .color(theme::TEXT_PRIMARY)
                             .strong()
-                            .size(12.5),
+                            .size(12.0),
                     );
                     ui.label(
                         egui::RichText::new("IMDb")
                             .color(theme::TEXT_MUTED)
-                            .size(10.0),
+                            .size(10.5),
                     );
                 });
             }
@@ -400,12 +621,12 @@ pub fn render_details_view(
                         egui::RichText::new(&state.item.rotten_tomatoes_rating)
                             .color(theme::TEXT_PRIMARY)
                             .strong()
-                            .size(12.5),
+                            .size(12.0),
                     );
                     ui.label(
                         egui::RichText::new("RT")
                             .color(theme::TEXT_MUTED)
-                            .size(10.0),
+                            .size(10.5),
                     );
                 });
             }
@@ -430,7 +651,7 @@ pub fn render_details_view(
                         egui::RichText::new(mc_val)
                             .color(theme::TEXT_PRIMARY)
                             .strong()
-                            .size(12.5),
+                            .size(12.0),
                     );
                 });
             }
@@ -443,24 +664,38 @@ pub fn render_details_view(
                         egui::RichText::new(format!("{:.1}", state.item.tmdb_rating))
                             .color(theme::TEXT_PRIMARY)
                             .strong()
-                            .size(12.5),
+                            .size(12.0),
                     );
                     ui.label(
                         egui::RichText::new("TMDB")
                             .color(theme::TEXT_MUTED)
-                            .size(10.0),
+                            .size(10.5),
                     );
                 });
             }
         });
     }
 
-    // Watch Trailer CTA (compact gold capsule with vector play triangle)
-    if !state.item.trailer_url.is_empty() {
-        info_ui.add_space(2.0);
-        if paint_watch_trailer_pill(&mut info_ui).clicked() {
+    // Watch Trailer CTA pinned flush with poster_rect.max.y (or below text on overflow)
+    let top_stack_h = (info_ui.cursor().min.y - poster_rect.min.y).max(0.0);
+    let mut actual_right_bottom = poster_rect.min.y + top_stack_h;
+    if has_trailer {
+        let (_col_top, btn_top, btn_bottom) =
+            compute_option1_right_column_layout(poster_rect, top_stack_h, trailer_btn_h);
+        let btn_offset = (btn_top - info_ui.cursor().min.y).max(0.0);
+        if btn_offset > 0.0 {
+            info_ui.add_space(btn_offset);
+        }
+        if paint_watch_trailer_pill(&mut info_ui, trailer_btn_h).clicked() {
             android_bridge::open_external_url(&state.item.trailer_url);
         }
+        actual_right_bottom = btn_bottom;
+    }
+
+    // Guarantee cursor clears both poster and right column before Synopsis
+    let target_body_y = poster_rect.max.y.max(actual_right_bottom) + 16.0;
+    if target_body_y > ui.cursor().min.y {
+        ui.add_space(target_body_y - ui.cursor().min.y);
     }
 
     // 2. Padded Body Sections Below Hero
@@ -676,10 +911,12 @@ pub fn render_details_view(
                     ui.spacing_mut().item_spacing.x = 8.0;
                     ui.spacing_mut().item_spacing.y = 8.0;
                     for prov in &streaming_providers {
-                        if paint_streaming_provider_pill(ui, prov).clicked()
-                            && !prov.link.is_empty()
-                        {
-                            android_bridge::open_external_url(&prov.link);
+                        if paint_streaming_provider_pill(ui, prov).clicked() {
+                            if prov.provider_name == "Cinejoy" {
+                                action = Some(DetailsAction::OpenCinejoy);
+                            } else if !prov.link.is_empty() {
+                                android_bridge::open_external_url(&prov.link);
+                            }
                         }
                     }
                 });
@@ -1081,59 +1318,74 @@ pub fn render_details_view(
 }
 
 fn estimate_info_column_height(painter: &egui::Painter, item: &MediaItem, info_w: f32) -> f32 {
-    let mut h = 18.0 + 4.0; // category badge pill + gap
+    let mut h = 19.0 + 5.5; // category badge pill + gap
     let mut title_job = egui::text::LayoutJob::simple(
         item.title.clone(),
-        egui::FontId::proportional(19.5),
+        egui::FontId::proportional(19.0),
         theme::TEXT_PRIMARY,
         info_w,
     );
     title_job.wrap = egui::text::TextWrapping {
-        max_rows: 3,
+        max_rows: 2,
         break_anywhere: false,
         overflow_character: Some('.'),
         ..Default::default()
     };
-    h += painter.layout_job(title_job).size().y + 4.0;
+    h += painter.layout_job(title_job).size().y;
 
     if !item.tagline.is_empty() {
         let mut tag_job = egui::text::LayoutJob::simple(
             item.tagline.clone(),
-            egui::FontId::proportional(11.5),
+            egui::FontId::proportional(11.0),
             theme::TEXT_HERO_EYEBROW,
             info_w,
         );
         tag_job.wrap = egui::text::TextWrapping {
-            max_rows: 2,
+            max_rows: 1,
             break_anywhere: false,
             overflow_character: Some('.'),
             ..Default::default()
         };
-        h += painter.layout_job(tag_job).size().y + 4.0;
+        h += 2.5 + painter.layout_job(tag_job).size().y;
     }
 
-    h += 18.0; // metadata line
+    h += 4.5 + 18.0; // metadata line
     if item.imdb_rating > 0.0
         || !item.rotten_tomatoes_rating.is_empty()
         || !item.metacritic_rating.is_empty()
         || item.tmdb_rating > 0.0
     {
-        h += 22.0; // ratings strip
-    }
-    if !item.trailer_url.is_empty() {
-        h += 40.0; // Watch Trailer CTA
+        h += 5.5 + 18.0; // ratings strip
     }
     h
 }
 
+fn paint_vertical_alpha_strip(painter: &egui::Painter, rect: Rect, top_a: u8, bot_a: u8) {
+    if rect.height() <= 0.0 || rect.width() <= 0.0 {
+        return;
+    }
+    let mut mesh = epaint::Mesh::default();
+    let top_c = Color32::from_rgba_unmultiplied(8, 10, 15, top_a);
+    let bot_c = Color32::from_rgba_unmultiplied(8, 10, 15, bot_a);
+    mesh.colored_vertex(Pos2::new(rect.min.x, rect.min.y), top_c);
+    mesh.colored_vertex(Pos2::new(rect.max.x, rect.min.y), top_c);
+    mesh.colored_vertex(Pos2::new(rect.min.x, rect.max.y), bot_c);
+    mesh.colored_vertex(Pos2::new(rect.max.x, rect.max.y), bot_c);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(1, 3, 2);
+    painter.add(egui::Shape::mesh(mesh));
+}
+
 fn paint_details_backdrop_scrim(painter: &egui::Painter, rect: Rect) {
-    // Top subtle vignette -> vivid upper-mid scene -> smooth ramp into solid #080A0F at bottom
+    // Top subtle vignette (0..24%) -> bright unobstructed upper scene (24..50%) ->
+    // darker contrast ramp behind Option 1 raised badge/title (~148 at 76%) -> solid #080A0F at 100%.
     let stops: &[(f32, u8)] = &[
-        (0.00, 95),
-        (0.22, 20),
-        (0.48, 65),
-        (0.72, 200),
-        (0.90, 245),
+        (0.00, 120),
+        (0.24, 0),
+        (0.50, 0),
+        (0.64, 72),
+        (0.76, 148),
+        (0.88, 224),
         (1.00, 255),
     ];
     let mut mesh = epaint::Mesh::default();
@@ -1183,7 +1435,7 @@ fn paint_compact_pill(
     );
 }
 
-fn paint_watch_trailer_pill(ui: &mut egui::Ui) -> egui::Response {
+fn paint_watch_trailer_pill(ui: &mut egui::Ui, h: f32) -> egui::Response {
     let galley = ui.painter().layout_no_wrap(
         "Watch Trailer".to_string(),
         egui::FontId::proportional(12.5),
@@ -1192,7 +1444,6 @@ fn paint_watch_trailer_pill(ui: &mut egui::Ui) -> egui::Response {
     let icon_w = 10.0;
     let gap = 6.0;
     let w = galley.size().x + icon_w + gap + 28.0;
-    let h = 34.0;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
     let bg = if resp.hovered() {
         theme::PRIMARY_HOVER
@@ -1255,14 +1506,14 @@ fn render_cast_card(
 
     let portrait_rect = Rect::from_min_size(rect.min + Vec2::new(7.0, 7.0), Vec2::splat(40.0));
     let p_rounding = CornerRadius::same(8);
-    let pp = ui.painter_at(portrait_rect);
-    theme::paint_placeholder_gradient(&pp, portrait_rect, p_rounding);
     if !member.profile_path.is_empty()
         && let Some((tex, tex_size)) =
             image_cache.get_or_request_sized(&member.profile_path, rt, client, tx, ui.ctx())
     {
         theme::paint_rounded_image_aspect_fill(ui, portrait_rect, p_rounding, tex, tex_size);
     } else {
+        let pp = ui.painter_at(portrait_rect);
+        theme::paint_placeholder_gradient(&pp, portrait_rect, p_rounding);
         let initials: String = member
             .name
             .split_whitespace()
@@ -1623,6 +1874,44 @@ mod tests {
     }
 
     #[test]
+    fn partition_providers_moves_cinejoy_to_index_zero() {
+        let providers = WatchProvidersResult {
+            flatrate: vec![
+                WatchProvider {
+                    provider_name: "Net11".into(),
+                    provider_type: "Web Stream".into(),
+                    link: "https://netmirror.app/?s=Extraction".into(),
+                    ..Default::default()
+                },
+                WatchProvider {
+                    provider_name: "Vidbox".into(),
+                    provider_type: "Web Stream".into(),
+                    link: "https://vidbox.to/search?q=Extraction".into(),
+                    ..Default::default()
+                },
+                WatchProvider {
+                    provider_name: "Cinejoy".into(),
+                    provider_type: "Web Stream".into(),
+                    link: "https://cinejoy.pk/movie/545609-extraction-2020".into(),
+                    ..Default::default()
+                },
+                WatchProvider {
+                    provider_name: "IMDb".into(),
+                    provider_type: "Reference".into(),
+                    link: "https://www.imdb.com/title/tt8936646/".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let (streaming, refs) = partition_providers(&providers);
+        let names: Vec<&str> = streaming.iter().map(|p| p.provider_name.as_str()).collect();
+        assert_eq!(names, vec!["Cinejoy", "Net11", "Vidbox"]);
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].provider_name, "IMDb");
+    }
+
+    #[test]
     fn details_state_initializes_copied_title_until_none_and_renders_pill() {
         let dir = std::env::temp_dir().join("cinevault_copy_title_test");
         let _ = std::fs::remove_dir_all(&dir);
@@ -1699,6 +1988,182 @@ mod tests {
                 );
             });
             out2.textures_delta.clear();
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn details_view_loaded_white_poster_has_no_dark_placeholder_mesh() {
+        let dir = std::env::temp_dir().join("cinevault_white_poster_corner_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let client = reqwest::Client::new();
+        let mut image_cache = ImageCache::new(dir.clone());
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let status_index = LibraryStatusIndex::default();
+        let ctx = egui::Context::default();
+        theme::apply_noir_gold_theme(&ctx);
+
+        let poster_url = "https://example.com/forrest_gump_white.png";
+        let backdrop_url = "https://example.com/forrest_gump_bg.png";
+        let white_poster = vec![255u8; 4 * 6 * 4];
+        let white_backdrop = vec![255u8; 16 * 9 * 4];
+        image_cache.insert_decoded(&ctx, poster_url.to_string(), 4, 6, white_poster);
+        image_cache.insert_decoded(&ctx, backdrop_url.to_string(), 16, 9, white_backdrop);
+
+        let item = MediaItem {
+            tmdb_id: 13,
+            media_type: "movie".into(),
+            title: "Forrest Gump".into(),
+            poster_path: poster_url.into(),
+            backdrop_path: backdrop_url.into(),
+            ..Default::default()
+        };
+        let mut state = DetailsState::open(item, None, WatchProvidersResult::default());
+        let raw_input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(412.0, 915.0))),
+            ..Default::default()
+        };
+
+        let mut out = ctx.run_ui(raw_input, |ui| {
+            let _ = render_details_view(
+                ui,
+                &mut state,
+                &status_index,
+                &mut image_cache,
+                rt.handle(),
+                &client,
+                &tx,
+                0.0,
+            );
+        });
+        out.textures_delta.clear();
+
+        // Confirm no placeholder gradient dark vertex (24, 29, 42) is emitted in poster area
+        let top_placeholder = Color32::from_rgb(24, 29, 42);
+        for clipped in &out.shapes {
+            if let egui::Shape::Mesh(mesh) = &clipped.shape {
+                let has_placeholder_color = mesh.vertices.iter().any(|v| v.color == top_placeholder);
+                assert!(
+                    !has_placeholder_color,
+                    "loaded poster must not paint placeholder gradient mesh underneath"
+                );
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn classify_hero_backdrop_mode_handles_landscape_panoramic_and_portrait() {
+        assert_eq!(
+            classify_hero_backdrop_mode(Vec2::new(1920.0, 1080.0)),
+            HeroBackdropMode::LandscapeFill
+        );
+        assert_eq!(
+            classify_hero_backdrop_mode(Vec2::new(1600.0, 400.0)),
+            HeroBackdropMode::PanoramicFitWithAmbient
+        );
+        assert_eq!(
+            classify_hero_backdrop_mode(Vec2::new(1000.0, 1500.0)),
+            HeroBackdropMode::PortraitAmbientBlur
+        );
+        assert_eq!(
+            classify_hero_backdrop_mode(Vec2::ZERO),
+            HeroBackdropMode::PortraitAmbientBlur
+        );
+    }
+
+    #[test]
+    fn option_a_hero_metrics_leave_upper_banner_unobstructed() {
+        let m = compute_hero_layout_metrics(Pos2::ZERO, 412.0, 32.0);
+        let unobstructed_ratio = (m.poster_rect.min.y - m.banner_rect.min.y) / m.banner_rect.height();
+        assert!(
+            unobstructed_ratio >= 0.60,
+            "expected >= 60% unobstructed banner above poster, got {unobstructed_ratio:.2}"
+        );
+        // Option 1: right column starts strictly flush with the top of the poster
+        assert_eq!(m.info_origin.y, m.poster_rect.min.y);
+        assert!(m.info_origin.x > m.poster_rect.max.x);
+        assert!(m.info_w >= 120.0);
+    }
+
+    #[test]
+    fn option1_right_column_flush_and_overflow_safety() {
+        let poster = Rect::from_min_size(Pos2::new(14.0, 190.0), Vec2::new(109.0, 164.0));
+        let btn_h = 33.0;
+
+        // Normal 1-2 line title (True Detective, Extraction, etc.): top & bottom flush
+        let (col_top, btn_top, btn_bottom) =
+            compute_option1_right_column_layout(poster, 96.0, btn_h);
+        assert_eq!(col_top, poster.min.y);
+        assert_eq!(btn_bottom, poster.max.y);
+        assert!(btn_top >= poster.min.y + 96.0 + 8.0);
+
+        // Overflow safety (extra-tall metadata): never overlaps text
+        let (col_top_ov, btn_top_ov, btn_bottom_ov) =
+            compute_option1_right_column_layout(poster, 140.0, btn_h);
+        assert_eq!(col_top_ov, poster.min.y);
+        assert_eq!(btn_top_ov, poster.min.y + 140.0 + 8.0);
+        assert_eq!(btn_bottom_ov, btn_top_ov + btn_h);
+    }
+
+    #[test]
+    fn details_view_renders_all_three_hero_backdrop_modes_headless() {
+        let dir = std::env::temp_dir().join("cinevault_hero_modes_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let client = reqwest::Client::new();
+        let mut image_cache = ImageCache::new(dir.clone());
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let status_index = LibraryStatusIndex::default();
+        let ctx = egui::Context::default();
+        theme::apply_noir_gold_theme(&ctx);
+
+        let cases = [
+            ("https://example.com/land.png", 16u32, 9u32, "Landscape"),
+            ("https://example.com/pano.png", 24u32, 6u32, "Panoramic"),
+            ("https://example.com/port.png", 6u32, 9u32, "Portrait"),
+        ];
+        for (url, w, h, title) in cases {
+            let rgba = vec![200u8; (w * h * 4) as usize];
+            image_cache.insert_decoded(&ctx, url.to_string(), w, h, rgba);
+            let blur_rgba = vec![120u8; 4 * 4 * 4];
+            image_cache.insert_decoded(&ctx, format!("__blur__::{url}"), 4, 4, blur_rgba);
+
+            let item = MediaItem {
+                tmdb_id: 77,
+                media_type: "movie".into(),
+                title: title.into(),
+                hero_backdrop_url: Some(url.to_string()),
+                poster_path: "https://example.com/port.png".into(),
+                ..Default::default()
+            };
+            let mut state = DetailsState::open(item, None, WatchProvidersResult::default());
+            let raw_input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(412.0, 915.0))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw_input, |ui| {
+                let _ = render_details_view(
+                    ui,
+                    &mut state,
+                    &status_index,
+                    &mut image_cache,
+                    rt.handle(),
+                    &client,
+                    &tx,
+                    32.0,
+                );
+            });
+            out.textures_delta.clear();
         }
 
         let _ = std::fs::remove_dir_all(&dir);

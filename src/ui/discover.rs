@@ -1489,8 +1489,6 @@ fn render_continue_watching_card(
         ui.scope_id().with(("cw_thumb", entry.id, &entry.title)),
         Sense::click(),
     );
-    let thumb_painter = ui.painter_at(thumb_rect);
-    theme::paint_placeholder_gradient(&thumb_painter, thumb_rect, CornerRadius::same(8));
     if let Some((tex_id, tex_size)) =
         image_cache.get_or_request_sized(&entry.poster_path, rt, client, tx, ui.ctx())
     {
@@ -1501,6 +1499,9 @@ fn render_continue_watching_card(
             tex_id,
             tex_size,
         );
+    } else {
+        let thumb_painter = ui.painter_at(thumb_rect);
+        theme::paint_placeholder_gradient(&thumb_painter, thumb_rect, CornerRadius::same(8));
     }
     if thumb_resp.clicked() {
         action = Some(DiscoverAction::OpenDetails(

@@ -81,9 +81,6 @@ pub fn render_shelf_poster_card(
 
     // 1. Exact 2:3 vertical portrait poster artwork (prefer poster_path over backdrop_path)
     let poster_rect = Rect::from_min_size(card_rect.min, Vec2::new(card_w, poster_h));
-    let poster_painter = ui.painter_at(poster_rect);
-    theme::paint_placeholder_gradient(&poster_painter, poster_rect, img_rounding);
-
     let img_url = if !item.poster_path.is_empty() {
         &item.poster_path
     } else {
@@ -94,6 +91,8 @@ pub fn render_shelf_poster_card(
     {
         theme::paint_rounded_image_aspect_fill(ui, poster_rect, img_rounding, tex_id, tex_size);
     } else {
+        let poster_painter = ui.painter_at(poster_rect);
+        theme::paint_placeholder_gradient(&poster_painter, poster_rect, img_rounding);
         let initials: String = item
             .title
             .split_whitespace()
@@ -395,20 +394,20 @@ pub fn render_poster_card(
         let (poster_rect, poster_resp) =
             ui.allocate_exact_size(Vec2::new(card_width, poster_height), Sense::click());
 
+        let img_rounding = CornerRadius {
+            nw: 12,
+            ne: 12,
+            sw: 0,
+            se: 0,
+        };
         let painter = ui.painter_at(poster_rect);
-        theme::paint_placeholder_gradient(&painter, poster_rect, CornerRadius::same(12));
 
         if let Some((tex_id, tex_size)) =
             image_cache.get_or_request_sized(&item.poster_path, rt, client, tx, ui.ctx())
         {
-            theme::paint_image_aspect_fill(
-                &painter,
-                poster_rect,
-                tex_id,
-                tex_size,
-                Color32::WHITE,
-            );
+            theme::paint_rounded_image_aspect_fill(ui, poster_rect, img_rounding, tex_id, tex_size);
         } else {
+            theme::paint_placeholder_gradient(&painter, poster_rect, img_rounding);
             let initials: String = item
                 .title
                 .split_whitespace()
