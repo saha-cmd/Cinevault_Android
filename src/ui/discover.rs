@@ -1,12 +1,13 @@
 use std::time::{Duration, Instant};
 
-use egui::{Color32, CornerRadius, Pos2, Rect, Sense, Stroke, Vec2};
+use egui::{Color32, CornerRadius, Pos2, Rect, Sense, Stroke, Vec2, epaint};
 
 use crate::db::LibraryStatusIndex;
 use crate::image_cache::ImageCache;
 use crate::models::{
     AppEvent, LibraryEntry, MediaCategory, MediaGenre, MediaItem, format_duration_seconds,
 };
+use crate::ui::details_view::{HeroBackdropMode, classify_hero_backdrop_mode};
 use crate::ui::poster_card;
 use crate::ui::theme;
 
@@ -696,11 +697,26 @@ const HERO_GAP_1_2: f32 = 4.0;
 const HERO_GAP_2_3: f32 = 8.0;
 const HERO_PAD_BOTTOM: f32 = 12.0;
 const HERO_BTN_DIAMETER: f32 = 36.0;
-const HERO_CROP_Y_BIAS: f32 = 0.15;
 
-/// Strictly fixed landscape hero image height across ALL titles (never shifts between slides).
+/// Compute the active visible non-completed items matching Discover's hero/grid filter.
+pub fn filter_visible_discover_items<'a>(
+    state: &'a DiscoverState,
+    status_index: &LibraryStatusIndex,
+) -> Vec<&'a MediaItem> {
+    state
+        .items
+        .iter()
+        .filter(|item| !status_index.is_completed(item.tmdb_id, &item.media_type, &item.imdb_id))
+        .filter(|item| {
+            !state.exclude_anime_in_discover
+                || (!item.is_anime && item.category() != MediaCategory::Anime)
+        })
+        .collect()
+}
+
+/// Strictly fixed widescreen 16:9 hero image height across ALL titles (never shifts between slides).
 pub(crate) fn hero_fixed_image_height(avail_w: f32) -> f32 {
-    (avail_w / 1.85).round().clamp(190.0, 210.0)
+    (avail_w * 9.0 / 16.0).round().clamp(188.0, 224.0)
 }
 
 /// Compute strictly fixed `(img_h, footer_h)` for the Option B minimal landscape hero card.
@@ -719,12 +735,58 @@ pub(crate) fn hero_panel_heights(avail_w: f32, title_line_h: f32, btn_diameter: 
     (img_h, footer_h)
 }
 
-fn hero_artwork_url(item: &MediaItem) -> &str {
-    if !item.backdrop_path.is_empty() {
-        &item.backdrop_path
-    } else {
-        &item.poster_path
+pub(crate) fn hero_artwork_url(item: &MediaItem) -> &str {
+    if let Some(clean) = item
+        .hero_backdrop_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return clean;
     }
+    let backdrop = item.backdrop_path.trim();
+    let poster = item.poster_path.trim();
+    if !backdrop.is_empty() && backdrop != poster {
+        backdrop
+    } else {
+        poster
+    }
+}
+
+fn paint_hero_vertical_alpha_strip(painter: &egui::Painter, rect: Rect, top_a: u8, bot_a: u8) {
+    if rect.height() <= 0.0 || rect.width() <= 0.0 {
+        return;
+    }
+    let mut mesh = epaint::Mesh::default();
+    let top_c = Color32::from_rgba_unmultiplied(8, 10, 15, top_a);
+    let bot_c = Color32::from_rgba_unmultiplied(8, 10, 15, bot_a);
+    mesh.colored_vertex(Pos2::new(rect.min.x, rect.min.y), top_c);
+    mesh.colored_vertex(Pos2::new(rect.max.x, rect.min.y), top_c);
+    mesh.colored_vertex(Pos2::new(rect.min.x, rect.max.y), bot_c);
+    mesh.colored_vertex(Pos2::new(rect.max.x, rect.max.y), bot_c);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(1, 3, 2);
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+fn paint_hero_bottom_fade(painter: &egui::Painter, rect: Rect, target_rgb: Color32) {
+    if rect.height() <= 0.0 || rect.width() <= 0.0 {
+        return;
+    }
+    let stops: &[(f32, u8)] = &[(0.70, 0), (0.82, 90), (0.93, 215), (1.00, 255)];
+    let mut mesh = epaint::Mesh::default();
+    for &(t, a) in stops {
+        let y = rect.min.y + rect.height() * t;
+        let c = Color32::from_rgba_unmultiplied(target_rgb.r(), target_rgb.g(), target_rgb.b(), a);
+        mesh.colored_vertex(Pos2::new(rect.min.x, y), c);
+        mesh.colored_vertex(Pos2::new(rect.max.x, y), c);
+    }
+    for i in 0..(stops.len().saturating_sub(1) as u32) {
+        let base = i * 2;
+        mesh.add_triangle(base, base + 1, base + 2);
+        mesh.add_triangle(base + 1, base + 3, base + 2);
+    }
+    painter.add(egui::Shape::mesh(mesh));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -760,11 +822,18 @@ fn render_hero_spotlight(
         state.hero_transition = None;
     }
 
-    // Pre-warm the upcoming slide's image so the 5-second transition enters cleanly
+    // Pre-warm the upcoming slide's image (plus ambient blur fallback if poster-only)
     if total_heroes > 1 {
         let next_idx = next_hero_index(state.hero_index, total_heroes, 1);
-        let next_url = hero_artwork_url(hero_items[next_idx]);
+        let next_item = hero_items[next_idx];
+        let next_url = hero_artwork_url(next_item);
         let _ = image_cache.get_or_request_sized(next_url, rt, client, tx, ui.ctx());
+        if next_item.hero_backdrop_url.is_none()
+            && (next_item.backdrop_path.trim().is_empty()
+                || next_item.backdrop_path.trim() == next_item.poster_path.trim())
+        {
+            let _ = image_cache.get_or_request_blurred(next_url, rt, client, tx, ui.ctx());
+        }
     }
 
     let mut action = None;
@@ -1199,25 +1268,154 @@ fn render_hero_slide_card(
 
     let bg_url = hero_artwork_url(item);
     let tex_opt = image_cache.get_or_request_sized(bg_url, rt, client, tx, ui.ctx());
+    let is_poster_only = !item.poster_path.trim().is_empty()
+        && bg_url == item.poster_path.trim();
 
     // Card background fill
     ui.painter()
         .rect_filled(card_rect, card_rounding, theme::BG_CARD);
 
-    // --- Top Zone: Fixed Full-Bleed Top-Weighted Smart Crop (zero letterboxing/borders) ---
+    // --- Top Zone: Clip-Safe 3-Mode 16:9 Artwork Stage + Smooth Bottom Fade Melt ---
     let img_rect = Rect::from_min_size(card_rect.min, Vec2::new(avail_w, img_h));
+    let img_clip = img_rect.intersect(ui.clip_rect());
+    let mut img_ui = ui.new_child(egui::UiBuilder::new().max_rect(img_rect));
+    img_ui.set_clip_rect(img_clip);
+
     if let Some((tex_id, tex_size)) = tex_opt {
-        theme::paint_rounded_image_aspect_fill_aligned(
-            ui,
-            img_rect,
-            img_rounding,
-            tex_id,
-            tex_size,
-            HERO_CROP_Y_BIAS,
-        );
+        let mode = if is_poster_only {
+            HeroBackdropMode::PortraitAmbientBlur
+        } else {
+            classify_hero_backdrop_mode(tex_size)
+        };
+        match mode {
+            HeroBackdropMode::LandscapeFill => {
+                let ratio = (tex_size.x / tex_size.y.max(1.0)).max(0.01);
+                let align_y = if (1.65..=1.90).contains(&ratio) {
+                    0.5
+                } else {
+                    0.32
+                };
+                theme::paint_rounded_image_aspect_fill_aligned(
+                    &img_ui,
+                    img_rect,
+                    img_rounding,
+                    tex_id,
+                    tex_size,
+                    align_y,
+                );
+            }
+            HeroBackdropMode::PanoramicFitWithAmbient => {
+                if let Some((btex, bsize)) =
+                    image_cache.get_or_request_blurred(bg_url, rt, client, tx, ui.ctx())
+                {
+                    theme::paint_rounded_image_aspect_fill_aligned(
+                        &img_ui,
+                        img_rect,
+                        img_rounding,
+                        btex,
+                        bsize,
+                        0.5,
+                    );
+                    img_ui.painter().rect_filled(
+                        img_rect,
+                        img_rounding,
+                        Color32::from_rgba_unmultiplied(8, 10, 15, 115),
+                    );
+                } else {
+                    theme::paint_placeholder_gradient(img_ui.painter(), img_rect, img_rounding);
+                }
+                let ratio = (tex_size.x / tex_size.y.max(1.0)).max(0.01);
+                let fit_w = img_rect.width();
+                let fit_h = (fit_w / ratio).clamp(72.0, img_h * 0.88);
+                let fit_cy = img_rect.min.y + img_h * 0.42;
+                let fit_min_y = (fit_cy - fit_h * 0.5)
+                    .clamp(img_rect.min.y, (img_rect.max.y - fit_h).max(img_rect.min.y));
+                let fit_rect = Rect::from_min_size(
+                    Pos2::new(img_rect.min.x, fit_min_y),
+                    Vec2::new(fit_w, fit_h),
+                );
+                img_ui.painter().image(
+                    tex_id,
+                    fit_rect,
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+                let fade_h = (fit_h * 0.22).clamp(10.0, 24.0);
+                paint_hero_vertical_alpha_strip(
+                    img_ui.painter(),
+                    Rect::from_min_size(fit_rect.min, Vec2::new(fit_w, fade_h)),
+                    160,
+                    0,
+                );
+                paint_hero_vertical_alpha_strip(
+                    img_ui.painter(),
+                    Rect::from_min_size(
+                        Pos2::new(fit_rect.min.x, fit_rect.max.y - fade_h),
+                        Vec2::new(fit_w, fade_h),
+                    ),
+                    0,
+                    175,
+                );
+            }
+            HeroBackdropMode::PortraitAmbientBlur => {
+                if let Some((btex, bsize)) =
+                    image_cache.get_or_request_blurred(bg_url, rt, client, tx, ui.ctx())
+                {
+                    theme::paint_rounded_image_aspect_fill_aligned(
+                        &img_ui,
+                        img_rect,
+                        img_rounding,
+                        btex,
+                        bsize,
+                        0.35,
+                    );
+                    img_ui.painter().rect_filled(
+                        img_rect,
+                        img_rounding,
+                        Color32::from_rgba_unmultiplied(8, 10, 15, 95),
+                    );
+                } else {
+                    theme::paint_placeholder_gradient(img_ui.painter(), img_rect, img_rounding);
+                }
+                // Centered complete 2:3 mini poster so portrait-only items never get sliced sideways
+                let mini_h = (img_h - 32.0).round().clamp(112.0, 166.0);
+                let mini_w = (mini_h * 2.0 / 3.0).round();
+                let mini_cy = img_rect.min.y + (img_h * 0.47).round();
+                let mini_rect = Rect::from_center_size(
+                    Pos2::new(img_rect.center().x, mini_cy),
+                    Vec2::new(mini_w, mini_h),
+                );
+                let mini_rounding = CornerRadius::same(8);
+                let shadow_rect = Rect::from_min_max(
+                    Pos2::new(mini_rect.min.x - 1.0, mini_rect.min.y + 3.0),
+                    Pos2::new(mini_rect.max.x + 1.0, mini_rect.max.y + 5.0),
+                );
+                img_ui.painter().rect_filled(
+                    shadow_rect,
+                    mini_rounding,
+                    Color32::from_rgba_unmultiplied(0, 0, 0, 120),
+                );
+                theme::paint_rounded_image_aspect_fill(
+                    &img_ui,
+                    mini_rect,
+                    mini_rounding,
+                    tex_id,
+                    tex_size,
+                );
+                img_ui.painter().rect_stroke(
+                    mini_rect,
+                    mini_rounding,
+                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 38)),
+                    egui::StrokeKind::Inside,
+                );
+            }
+        }
     } else {
-        theme::paint_placeholder_gradient(ui.painter(), img_rect, img_rounding);
+        theme::paint_placeholder_gradient(img_ui.painter(), img_rect, img_rounding);
     }
+
+    // Smooth multi-stop melt from artwork into footer BG_CARD (no harsh 1px divider line)
+    paint_hero_bottom_fade(img_ui.painter(), img_rect, theme::BG_CARD);
 
     // --- Bottom Zone: Compact Dark Info Panel ---
     let footer_rect = Rect::from_min_size(
@@ -1226,15 +1424,6 @@ fn render_hero_slide_card(
     );
     ui.painter()
         .rect_filled(footer_rect, footer_rounding, theme::BG_CARD);
-
-    // Subtle 1px seam divider separating artwork from the dark info panel
-    ui.painter().line_segment(
-        [
-            Pos2::new(card_rect.min.x, img_rect.max.y),
-            Pos2::new(card_rect.max.x, img_rect.max.y),
-        ],
-        Stroke::new(1.0, theme::BORDER_SUBTLE),
-    );
 
     let inner_left = footer_rect.min.x + HERO_PAD_X;
     let inner_right = footer_rect.max.x - HERO_PAD_X;
@@ -1645,9 +1834,11 @@ mod tests {
 
     #[test]
     fn hero_fixed_image_height_is_clamped_minimal_landscape() {
-        let (img_h, footer_h) = hero_panel_heights(380.0, 20.0, HERO_BTN_DIAMETER);
-        assert_eq!(img_h, 205.0);
-        assert!(img_h >= 190.0 && img_h <= 210.0);
+        let (img_h, footer_h) = hero_panel_heights(384.0, 20.0, HERO_BTN_DIAMETER);
+        assert!(
+            (214.0..=218.0).contains(&img_h),
+            "expected true 16:9 height 214..=218 for 384dp width, got {img_h}"
+        );
         let controls_bottom =
             HERO_PAD_TOP + HERO_ROW1_H + HERO_GAP_1_2 + 20.0 + HERO_GAP_2_3 + HERO_BTN_DIAMETER;
         assert!(
@@ -1656,8 +1847,155 @@ mod tests {
             footer_h - controls_bottom
         );
 
-        assert_eq!(hero_fixed_image_height(320.0), 190.0);
-        assert_eq!(hero_fixed_image_height(640.0), 210.0);
+        assert_eq!(hero_fixed_image_height(320.0), 188.0);
+        assert_eq!(hero_fixed_image_height(640.0), 224.0);
+    }
+
+    #[test]
+    fn hero_artwork_url_prefers_clean_backdrop_over_raw_backdrop_and_poster() {
+        let mut item = MediaItem {
+            title: "Under the Dome".into(),
+            poster_path: "https://example.com/poster.jpg".into(),
+            backdrop_path: "https://example.com/promo_banner.jpg".into(),
+            ..Default::default()
+        };
+        assert_eq!(hero_artwork_url(&item), "https://example.com/promo_banner.jpg");
+
+        item.hero_backdrop_url =
+            Some("https://images.metahub.space/background/medium/tt1553656/img".into());
+        assert_eq!(
+            hero_artwork_url(&item),
+            "https://images.metahub.space/background/medium/tt1553656/img"
+        );
+
+        // If raw backdrop equals poster and hero_backdrop_url is None, falls back to poster
+        item.hero_backdrop_url = None;
+        item.backdrop_path = "https://example.com/poster.jpg".into();
+        assert_eq!(hero_artwork_url(&item), "https://example.com/poster.jpg");
+    }
+
+    #[test]
+    fn discover_hero_spotlight_renders_all_three_modes_and_slide_transition_headless() {
+        let dir = std::env::temp_dir().join("cinevault_discover_hero_modes_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let client = reqwest::Client::new();
+        let mut image_cache = ImageCache::new(dir.clone());
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let status_index = LibraryStatusIndex::default();
+        let ctx = egui::Context::default();
+        theme::apply_noir_gold_theme(&ctx);
+
+        let land_url = "https://example.com/land_16_9.png";
+        let pano_url = "https://example.com/pano_4_1.png";
+        let port_url = "https://example.com/port_2_3.png";
+
+        image_cache.insert_decoded(&ctx, land_url.into(), 16, 9, vec![210u8; 16 * 9 * 4]);
+        image_cache.insert_decoded(&ctx, pano_url.into(), 24, 6, vec![190u8; 24 * 6 * 4]);
+        image_cache.insert_decoded(&ctx, port_url.into(), 6, 9, vec![230u8; 6 * 9 * 4]);
+        image_cache.insert_decoded(
+            &ctx,
+            format!("__blur__::{pano_url}"),
+            4,
+            4,
+            vec![90u8; 4 * 4 * 4],
+        );
+        image_cache.insert_decoded(
+            &ctx,
+            format!("__blur__::{port_url}"),
+            4,
+            4,
+            vec![100u8; 4 * 4 * 4],
+        );
+
+        let items = vec![
+            MediaItem {
+                tmdb_id: 1,
+                media_type: "movie".into(),
+                title: "Landscape Title".into(),
+                release_year: "2024".into(),
+                hero_backdrop_url: Some(land_url.into()),
+                poster_path: port_url.into(),
+                ..Default::default()
+            },
+            MediaItem {
+                tmdb_id: 2,
+                media_type: "tv".into(),
+                is_anime: true,
+                title: "Panoramic Anime".into(),
+                release_year: "2025".into(),
+                backdrop_path: pano_url.into(),
+                poster_path: port_url.into(),
+                ..Default::default()
+            },
+            MediaItem {
+                tmdb_id: 3,
+                media_type: "movie".into(),
+                title: "Poster Only Movie".into(),
+                release_year: "1994".into(),
+                poster_path: port_url.into(),
+                ..Default::default()
+            },
+        ];
+
+        let mut state = DiscoverState::default();
+        state.items = items;
+        let raw_input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(412.0, 915.0))),
+            ..Default::default()
+        };
+
+        // Stationary frames for all 3 modes
+        for idx in 0..3 {
+            let mut out = ctx.run_ui(raw_input.clone(), |ui| {
+                let refs: Vec<&MediaItem> = state.items.iter().collect();
+                let mut st = DiscoverState::default();
+                st.hero_index = idx;
+                st.hero_last_scope = Some((st.selected_category, st.selected_genre));
+                let _ = render_hero_spotlight(
+                    ui,
+                    &refs,
+                    &mut st,
+                    &status_index,
+                    &mut image_cache,
+                    rt.handle(),
+                    &client,
+                    &tx,
+                );
+            });
+            out.textures_delta.clear();
+        }
+
+        // Mid-slide transition frame between Landscape and Panoramic
+        let mut out_slide = ctx.run_ui(raw_input, |ui| {
+            let refs: Vec<&MediaItem> = state.items.iter().collect();
+            let mut st = DiscoverState::default();
+            st.hero_index = 1;
+            st.hero_last_scope = Some((st.selected_category, st.selected_genre));
+            st.hero_transition = Some(HeroSlideTransition {
+                from_index: 0,
+                to_index: 1,
+                direction: 1.0,
+                start_t: 0.0,
+                started_at: Instant::now() - Duration::from_millis(120),
+            });
+            let _ = render_hero_spotlight(
+                ui,
+                &refs,
+                &mut st,
+                &status_index,
+                &mut image_cache,
+                rt.handle(),
+                &client,
+                &tx,
+            );
+        });
+        out_slide.textures_delta.clear();
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

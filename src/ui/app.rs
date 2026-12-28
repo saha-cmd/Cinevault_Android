@@ -240,6 +240,10 @@ pub struct CineVaultApp {
     // Session cache for resolved actor IMDb nm* IDs (normalized_name -> nm_id)
     cast_imdb_cache: std::collections::HashMap<String, String>,
 
+    // Session cache & in-flight guard for Discover hero clean 16:9 backdrops
+    hero_backdrop_cache: std::collections::HashMap<String, Option<String>>,
+    hero_backdrop_in_flight: std::collections::HashSet<String>,
+
     toast: Option<ToastBanner>,
 }
 
@@ -332,6 +336,8 @@ impl CineVaultApp {
             app_logo_texture: None,
             app_logo_load_failed: false,
             cast_imdb_cache: std::collections::HashMap::new(),
+            hero_backdrop_cache: std::collections::HashMap::new(),
+            hero_backdrop_in_flight: std::collections::HashSet::new(),
             toast: None,
         };
 
@@ -352,6 +358,7 @@ impl CineVaultApp {
         }
 
         if start_background_tasks {
+            app.spawn_missing_hero_backdrops(egui_ctx.clone());
             app.spawn_discover_fetch(
                 MediaCategory::All,
                 MediaGenre::All,
@@ -371,6 +378,112 @@ impl CineVaultApp {
         }
 
         app
+    }
+
+    fn hero_backdrop_cache_key(item: &MediaItem) -> String {
+        let imdb = item.imdb_id.trim();
+        if !imdb.is_empty() {
+            format!("imdb:{}", imdb.to_ascii_lowercase())
+        } else {
+            format!(
+                "{}:{}:{}:{}",
+                item.media_type.trim().to_ascii_lowercase(),
+                item.tmdb_id,
+                item.title.trim().to_ascii_lowercase(),
+                item.release_year.trim()
+            )
+        }
+    }
+
+    fn apply_cached_hero_backdrops(&mut self) {
+        for item in &mut self.discover.items {
+            if item
+                .hero_backdrop_url
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+            {
+                let key = Self::hero_backdrop_cache_key(item);
+                if let Some(Some(url)) = self.hero_backdrop_cache.get(&key)
+                    && !url.trim().is_empty()
+                {
+                    item.hero_backdrop_url = Some(url.clone());
+                }
+            }
+        }
+    }
+
+    fn spawn_missing_hero_backdrops(&mut self, egui_ctx: Option<egui::Context>) {
+        self.apply_cached_hero_backdrops();
+        if !self.background_enabled {
+            return;
+        }
+        let candidates: Vec<MediaItem> =
+            crate::ui::discover::filter_visible_discover_items(&self.discover, &self.status_index)
+                .into_iter()
+                .take(5)
+                .cloned()
+                .collect();
+
+        for item in candidates {
+            if !item
+                .hero_backdrop_url
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+            {
+                continue;
+            }
+            let key = Self::hero_backdrop_cache_key(&item);
+            if self.hero_backdrop_cache.contains_key(&key)
+                || !self.hero_backdrop_in_flight.insert(key.clone())
+            {
+                continue;
+            }
+
+            let client = self.client.clone();
+            let tmdb_api_key = self.settings.tmdb_api_key.trim().to_string();
+            let tx = self.event_tx.clone();
+            let ctx_clone = egui_ctx.clone();
+            self.rt.spawn(async move {
+                let mut real_tmdb_id = item
+                    .resolved_tmdb_id
+                    .filter(|&id| crate::models::is_real_tmdb_id(id))
+                    .or_else(|| {
+                        crate::models::is_real_tmdb_id(item.tmdb_id).then_some(item.tmdb_id)
+                    });
+                if real_tmdb_id.is_none()
+                    && !tmdb_api_key.is_empty()
+                    && !item.imdb_id.trim().is_empty()
+                {
+                    real_tmdb_id = media_service::resolve_real_tmdb_id_via_wikidata(
+                        &client,
+                        &item.imdb_id,
+                        &item.media_type,
+                    )
+                    .await;
+                }
+                let backdrop_url = media_service::resolve_clean_hero_backdrop(
+                    &client,
+                    &item,
+                    real_tmdb_id,
+                    &tmdb_api_key,
+                )
+                .await;
+                let _ = tx.send(AppEvent::HeroBackdropResolved {
+                    key,
+                    imdb_id: item.imdb_id,
+                    tmdb_id: item.tmdb_id,
+                    media_type: item.media_type,
+                    backdrop_url,
+                });
+                if let Some(ctx) = ctx_clone {
+                    ctx.request_repaint();
+                }
+            });
+        }
     }
 
     fn reload_library_cache(&mut self) {
@@ -828,6 +941,7 @@ impl CineVaultApp {
             )
             .unwrap_or_default();
             if self.background_enabled {
+                self.spawn_missing_hero_backdrops(egui_ctx.cloned());
                 self.spawn_discover_fetch(
                     MediaCategory::All,
                     self.discover.selected_genre,
@@ -860,7 +974,21 @@ impl CineVaultApp {
         self.details_history.clear();
     }
 
-    fn spawn_details_fetch(&self, item: MediaItem, egui_ctx: Option<egui::Context>) {
+    fn spawn_details_fetch(&self, mut item: MediaItem, egui_ctx: Option<egui::Context>) {
+        if item
+            .hero_backdrop_url
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty()
+        {
+            let key = Self::hero_backdrop_cache_key(&item);
+            if let Some(Some(url)) = self.hero_backdrop_cache.get(&key)
+                && !url.trim().is_empty()
+            {
+                item.hero_backdrop_url = Some(url.clone());
+            }
+        }
         let client = self.client.clone();
         let db = self.db.clone();
         let settings = self.settings.clone();
@@ -1514,7 +1642,13 @@ impl CineVaultApp {
                         self.discover.error_message = None;
                         self.discover.page = page;
                         if append {
-                            for item in items {
+                            for mut item in items {
+                                let key = Self::hero_backdrop_cache_key(&item);
+                                if let Some(Some(url)) = self.hero_backdrop_cache.get(&key)
+                                    && !url.trim().is_empty()
+                                {
+                                    item.hero_backdrop_url = Some(url.clone());
+                                }
                                 if !self.discover.items.iter().any(|existing| {
                                     existing.tmdb_id == item.tmdb_id
                                         && existing.media_type == item.media_type
@@ -1523,9 +1657,33 @@ impl CineVaultApp {
                                 }
                             }
                         } else {
-                            self.discover.items = items;
+                            let prev_backdrops: std::collections::HashMap<String, String> = self
+                                .discover
+                                .items
+                                .iter()
+                                .filter_map(|it| {
+                                    it.hero_backdrop_url
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(|u| (Self::hero_backdrop_cache_key(it), u.to_string()))
+                                })
+                                .collect();
+                            let mut next_items = items;
+                            for it in &mut next_items {
+                                let key = Self::hero_backdrop_cache_key(it);
+                                if let Some(Some(u)) = self.hero_backdrop_cache.get(&key)
+                                    && !u.trim().is_empty()
+                                {
+                                    it.hero_backdrop_url = Some(u.clone());
+                                } else if let Some(u) = prev_backdrops.get(&key) {
+                                    it.hero_backdrop_url = Some(u.clone());
+                                }
+                            }
+                            self.discover.items = next_items;
                             self.discover.last_auto_fetch_len = usize::MAX;
                         }
+                        self.spawn_missing_hero_backdrops(Some(ctx.clone()));
                         if self
                             .discover
                             .because_watching_shelves
@@ -1688,6 +1846,36 @@ impl CineVaultApp {
                         );
                         android_bridge::open_external_url(&final_url);
                     }
+                }
+                AppEvent::HeroBackdropResolved {
+                    key,
+                    imdb_id,
+                    tmdb_id,
+                    media_type,
+                    backdrop_url,
+                } => {
+                    self.hero_backdrop_in_flight.remove(&key);
+                    self.hero_backdrop_cache.insert(key.clone(), backdrop_url.clone());
+                    if let Some(url) = backdrop_url.filter(|s| !s.trim().is_empty()) {
+                        for it in &mut self.discover.items {
+                            let same = Self::hero_backdrop_cache_key(it) == key
+                                || (!imdb_id.is_empty() && it.imdb_id == imdb_id)
+                                || (it.tmdb_id == tmdb_id && it.media_type == media_type);
+                            if same {
+                                it.hero_backdrop_url = Some(url.clone());
+                            }
+                        }
+                        if let Some(det) = &mut self.details {
+                            let same = Self::hero_backdrop_cache_key(&det.item) == key
+                                || (!imdb_id.is_empty() && det.item.imdb_id == imdb_id)
+                                || (det.item.tmdb_id == tmdb_id
+                                    && det.item.media_type == media_type);
+                            if same {
+                                det.item.hero_backdrop_url = Some(url);
+                            }
+                        }
+                    }
+                    ctx.request_repaint();
                 }
                 AppEvent::DetailsFailed { error } => {
                     if let Some(det) = &mut self.details {
@@ -2011,6 +2199,7 @@ impl CineVaultApp {
             return;
         }
         self.reload_library_cache();
+        self.spawn_missing_hero_backdrops(egui_ctx.clone());
         self.refresh_because_watching_shelves(egui_ctx);
         self.schedule_debounced_sync();
         self.show_toast(
@@ -2039,6 +2228,7 @@ impl CineVaultApp {
         ) {
             Ok(_) => {
                 self.reload_library_cache();
+                self.spawn_missing_hero_backdrops(egui_ctx.clone());
                 self.refresh_because_watching_shelves(egui_ctx);
                 self.schedule_debounced_sync();
                 self.show_toast("Removed from library", false);
@@ -2436,6 +2626,7 @@ impl CineVaultApp {
                 )
                 .unwrap_or_default();
                 if self.background_enabled {
+                    self.spawn_missing_hero_backdrops(Some(ctx.clone()));
                     self.spawn_discover_fetch(
                         cat,
                         self.discover.selected_genre,
@@ -3035,6 +3226,7 @@ impl eframe::App for CineVaultApp {
                                                 .unwrap_or_default();
                                             self.discover.error_message = None;
                                             self.discover.page = 1;
+                                            self.spawn_missing_hero_backdrops(Some(ctx.clone()));
                                             self.spawn_discover_fetch(
                                                 cat,
                                                 genre,

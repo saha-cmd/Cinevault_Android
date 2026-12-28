@@ -876,6 +876,13 @@ pub enum AppEvent {
         url: String,
         open_after_resolve: bool,
     },
+    HeroBackdropResolved {
+        key: String,
+        imdb_id: String,
+        tmdb_id: i64,
+        media_type: String,
+        backdrop_url: Option<String>,
+    },
     ImageDecoded {
         url: String,
         width: u32,
