@@ -11,7 +11,10 @@
 #     private static native void nativeOnSafImportResult(java.lang.String, java.lang.String);
 #     private static native void nativeOnSafExportResult(boolean, java.lang.String);
 #     private static native void nativeOnLifecycleEvent(boolean);
+#     private static native void nativeOnBackPressed();
 #     public int[] getSafeAreaInsets();
+#     public void setBackInterceptEnabled(boolean);
+#     public void moveTaskToBackFromRust();
 #     public boolean openExternalUrl(java.lang.String);
 #     public boolean openCustomTab(java.lang.String);
 #     public void launchExportDocument(java.lang.String, java.lang.String);

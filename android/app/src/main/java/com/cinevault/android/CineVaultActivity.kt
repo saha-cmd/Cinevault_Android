@@ -8,12 +8,16 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Looper
 import android.provider.Settings
 import android.util.Log
+import android.window.OnBackInvokedCallback
+import android.window.OnBackInvokedDispatcher
 import androidx.browser.customtabs.CustomTabsIntent
 import androidx.core.content.FileProvider
+import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import java.io.File
@@ -44,12 +48,18 @@ class CineVaultActivity : NativeActivity() {
 
         @JvmStatic
         private external fun nativeOnLifecycleEvent(isResumed: Boolean)
+
+        @JvmStatic
+        private external fun nativeOnBackPressed()
     }
 
     private var pendingExportJson: String? = null
     private var pendingInstallApkPath: String? = null
     @Volatile private var lastLaunchError: String? = null
     @Volatile private var cachedSafeAreaInsets: IntArray = intArrayOf(0, 0, 0, 0)
+    @Volatile private var backInterceptEnabled: Boolean = false
+    private var backCallbackRegistered: Boolean = false
+    private var backInvokedCallback: Any? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -57,21 +67,23 @@ class CineVaultActivity : NativeActivity() {
         window?.decorView?.setOnApplyWindowInsetsListener { view, insets ->
             try {
                 val compat = WindowInsetsCompat.toWindowInsetsCompat(insets, view)
-                val bars = compat.getInsets(
-                    WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
-                )
-                cachedSafeAreaInsets = intArrayOf(bars.top, bars.right, bars.bottom, bars.left)
+                updateSafeAreaInsets(compat)
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to update cached safe-area insets", e)
             }
             insets
         }
         window?.decorView?.let { v -> v.post { v.requestApplyInsets() } }
+        updateBackInvokedRegistration()
         handleOAuthIntent(intent)
     }
 
     override fun onResume() {
         super.onResume()
+        window?.decorView?.let { v ->
+            ViewCompat.getRootWindowInsets(v)?.let { updateSafeAreaInsets(it) }
+            v.requestApplyInsets()
+        }
         nativeOnLifecycleEvent(true)
         val pendingPath = pendingInstallApkPath
         if (pendingPath != null && packageManager.canRequestPackageInstalls()) {
@@ -83,6 +95,104 @@ class CineVaultActivity : NativeActivity() {
     override fun onPause() {
         nativeOnLifecycleEvent(false)
         super.onPause()
+    }
+
+    override fun onDestroy() {
+        unregisterBackInvokedCallbackIfNeeded()
+        super.onDestroy()
+    }
+
+    private fun updateSafeAreaInsets(compat: WindowInsetsCompat) {
+        val bars = compat.getInsets(
+            WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+        )
+        val navBarsIgnoringVis = compat.getInsetsIgnoringVisibility(
+            WindowInsetsCompat.Type.navigationBars()
+        )
+        val bottomInset = maxOf(bars.bottom, navBarsIgnoringVis.bottom)
+        cachedSafeAreaInsets = intArrayOf(bars.top, bars.right, bottomInset, bars.left)
+    }
+
+    private fun notifyNativeBackPressed() {
+        Log.d(TAG, "Back intercepted (enabled=$backInterceptEnabled) / dispatched")
+        try {
+            nativeOnBackPressed()
+        } catch (e: UnsatisfiedLinkError) {
+            Log.e(TAG, "nativeOnBackPressed failed (UnsatisfiedLinkError)", e)
+        }
+    }
+
+    private fun updateBackInvokedRegistration() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            return
+        }
+        if (backInterceptEnabled) {
+            if (!backCallbackRegistered) {
+                val cb = (backInvokedCallback as? OnBackInvokedCallback) ?: OnBackInvokedCallback {
+                    notifyNativeBackPressed()
+                }.also { backInvokedCallback = it }
+                try {
+                    onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                        OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                        cb
+                    )
+                    backCallbackRegistered = true
+                } catch (e: Exception) {
+                    Log.e(TAG, "Failed to register OnBackInvokedCallback", e)
+                }
+            }
+        } else {
+            unregisterBackInvokedCallbackIfNeeded()
+        }
+    }
+
+    private fun unregisterBackInvokedCallbackIfNeeded() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            return
+        }
+        val cb = backInvokedCallback as? OnBackInvokedCallback ?: return
+        if (backCallbackRegistered) {
+            try {
+                onBackInvokedDispatcher.unregisterOnBackInvokedCallback(cb)
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to unregister OnBackInvokedCallback", e)
+            } finally {
+                backCallbackRegistered = false
+            }
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        // Fallback for API <= 32 or devices where enableOnBackInvokedCallback is disabled.
+        if (backInterceptEnabled) {
+            notifyNativeBackPressed()
+            return
+        }
+        @Suppress("DEPRECATION")
+        super.onBackPressed()
+    }
+
+    @Suppress("unused")
+    fun setBackInterceptEnabled(enabled: Boolean) {
+        runOnUiThread {
+            val needsSync = backInterceptEnabled != enabled ||
+                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && backCallbackRegistered != enabled)
+            if (!needsSync) {
+                return@runOnUiThread
+            }
+            backInterceptEnabled = enabled
+            updateBackInvokedRegistration()
+            Log.d(TAG, "Back intercept updated (enabled=$enabled)")
+        }
+    }
+
+    @Suppress("unused")
+    fun moveTaskToBackFromRust() {
+        runOnUiThread {
+            Log.d(TAG, "Moving task to back from Rust root screen")
+            moveTaskToBack(true)
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -101,6 +211,16 @@ class CineVaultActivity : NativeActivity() {
 
     @Suppress("unused")
     fun getSafeAreaInsets(): IntArray {
+        val current = cachedSafeAreaInsets
+        if (current[0] == 0 && current[1] == 0 && current[2] == 0 && current[3] == 0) {
+            try {
+                window?.decorView?.let { v ->
+                    ViewCompat.getRootWindowInsets(v)?.let { updateSafeAreaInsets(it) }
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Fallback root window insets read failed", e)
+            }
+        }
         return cachedSafeAreaInsets
     }
 

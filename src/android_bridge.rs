@@ -1,6 +1,7 @@
 //! Android JNI + `ndk-context` bridge with clean host/desktop fallbacks.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicI8, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use tokio::sync::mpsc;
@@ -56,6 +57,73 @@ static SAF_SENDER: OnceLock<Mutex<Option<mpsc::UnboundedSender<SafBridgeEvent>>>
 static SAF_PENDING: OnceLock<Mutex<Vec<SafBridgeEvent>>> = OnceLock::new();
 static LIFECYCLE_SENDER: OnceLock<Mutex<Option<mpsc::UnboundedSender<LifecycleSignal>>>> =
     OnceLock::new();
+static PENDING_BACK_PRESSES: AtomicUsize = AtomicUsize::new(0);
+static BACK_EGUI_CTX: OnceLock<Mutex<Option<egui::Context>>> = OnceLock::new();
+// -1 = unset, 0 = false, 1 = true (avoids redundant per-frame JNI calls).
+static LAST_BACK_INTERCEPT_ENABLED: AtomicI8 = AtomicI8::new(-1);
+
+fn back_egui_ctx_store() -> &'static Mutex<Option<egui::Context>> {
+    BACK_EGUI_CTX.get_or_init(|| Mutex::new(None))
+}
+
+/// Register the `egui::Context` woken immediately when Android delivers a Back press.
+pub fn register_back_repaint_ctx(ctx: &egui::Context) {
+    if let Ok(mut guard) = back_egui_ctx_store().lock() {
+        *guard = Some(ctx.clone());
+    }
+}
+
+/// Force the next `set_back_intercept_enabled` call to sync over JNI (e.g. on Activity resume).
+pub fn reset_back_intercept_cache() {
+    LAST_BACK_INTERCEPT_ENABLED.store(-1, Ordering::Release);
+}
+
+/// Queue a pending Android system Back press and wake the UI immediately.
+pub fn push_pending_back_press() {
+    PENDING_BACK_PRESSES.fetch_add(1, Ordering::AcqRel);
+    if let Ok(guard) = back_egui_ctx_store().lock()
+        && let Some(ctx) = guard.as_ref()
+    {
+        ctx.request_repaint();
+    }
+}
+
+/// Atomically consume one queued Android system Back press, if available.
+pub fn take_pending_back_press() -> bool {
+    PENDING_BACK_PRESSES
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            if cur > 0 { Some(cur - 1) } else { None }
+        })
+        .is_ok()
+}
+
+/// Toggle Android system Back interception only when the state actually changes.
+pub fn set_back_intercept_enabled(enabled: bool) {
+    let target: i8 = if enabled { 1 } else { 0 };
+    if LAST_BACK_INTERCEPT_ENABLED.load(Ordering::Acquire) == target {
+        return;
+    }
+
+    #[cfg(target_os = "android")]
+    {
+        if android_jni::call_set_back_intercept_enabled(enabled).is_ok() {
+            LAST_BACK_INTERCEPT_ENABLED.store(target, Ordering::Release);
+        }
+    }
+
+    #[cfg(not(target_os = "android"))]
+    {
+        LAST_BACK_INTERCEPT_ENABLED.store(target, Ordering::Release);
+    }
+}
+
+/// Safety fallback asking Android to move the task to the back from the root screen.
+pub fn move_task_to_back() {
+    #[cfg(target_os = "android")]
+    {
+        android_jni::call_move_task_to_back();
+    }
+}
 
 fn internal_path_store() -> &'static Mutex<Option<PathBuf>> {
     INTERNAL_DATA_PATH.get_or_init(|| Mutex::new(None))
@@ -316,6 +384,7 @@ pub fn launch_saf_import() -> Result<(), String> {
 /// object rather than `CineVaultActivity`.
 #[cfg(target_os = "android")]
 pub fn init_android_activity(vm_ptr: *mut std::ffi::c_void, activity_ptr: *mut std::ffi::c_void) {
+    reset_back_intercept_cache();
     android_jni::store_activity_ref(vm_ptr, activity_ptr);
 }
 
@@ -678,6 +747,33 @@ mod android_jni {
             env.call_method(activity, "launchImportDocument", "()V", &[])?;
             Ok(())
         })
+    }
+
+    pub fn call_set_back_intercept_enabled(enabled: bool) -> Result<(), String> {
+        with_activity("setBackInterceptEnabled", |env, activity| {
+            env.call_method(
+                activity,
+                "setBackInterceptEnabled",
+                "(Z)V",
+                &[JValue::Bool(u8::from(enabled))],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn call_move_task_to_back() {
+        let _ = with_activity("moveTaskToBackFromRust", |env, activity| {
+            env.call_method(activity, "moveTaskToBackFromRust", "()V", &[])?;
+            Ok(())
+        });
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_com_cinevault_android_CineVaultActivity_nativeOnBackPressed(
+        _env: JNIEnv<'_>,
+        _class: JClass<'_>,
+    ) {
+        push_pending_back_press();
     }
 
     #[unsafe(no_mangle)]

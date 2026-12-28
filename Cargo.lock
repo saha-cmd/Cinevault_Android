@@ -316,7 +316,7 @@ dependencies = [
 
 [[package]]
 name = "cinevault_android"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "android-activity",
  "android_logger",

@@ -205,9 +205,11 @@ pub struct CineVaultApp {
     library_state: LibraryState,
     details: Option<DetailsState>,
     details_transition: Option<DetailsTransition>,
+    details_history: Vec<MediaItem>,
     details_scroll_epoch: u64,
     details_scroll_to_top: bool,
     status_sheet_item: Option<MediaItem>,
+    back_repaint_ctx_registered: bool,
 
     library_entries: Vec<LibraryEntry>,
     continue_watching: Vec<LibraryEntry>,
@@ -307,9 +309,11 @@ impl CineVaultApp {
             library_state: LibraryState::default(),
             details: None,
             details_transition: None,
+            details_history: Vec::new(),
             details_scroll_epoch: 0,
             details_scroll_to_top: false,
             status_sheet_item: None,
+            back_repaint_ctx_registered: false,
             library_entries: Vec::new(),
             continue_watching: Vec::new(),
             status_index: LibraryStatusIndex::default(),
@@ -721,10 +725,7 @@ impl CineVaultApp {
     ) {
         match act {
             SearchPageAction::Back => {
-                self.search_page.open = false;
-                self.search_page.dirty_at = None;
-                self.search_page.is_loading = false;
-                self.abort_and_bump_search_seq();
+                self.close_search_page();
                 ctx.request_repaint();
             }
             SearchPageAction::QueryChanged => {
@@ -800,6 +801,48 @@ impl CineVaultApp {
         }
     }
 
+    fn close_search_page(&mut self) {
+        self.search_page.open = false;
+        self.search_page.dirty_at = None;
+        self.search_page.is_loading = false;
+        self.abort_and_bump_search_seq();
+    }
+
+    fn switch_to_discover_home(&mut self, egui_ctx: Option<&egui::Context>) {
+        let changed = self.discover.selected_category != MediaCategory::All;
+        self.active_tab = ActiveTab::Discover;
+        self.last_non_settings_tab = ActiveTab::Discover;
+        self.trending_list_open = false;
+        self.discover.selected_category = MediaCategory::All;
+        self.discover.exclude_anime_in_discover = false;
+        self.discover.hero_index = 0;
+        self.discover.error_message = None;
+        self.discover.page = 1;
+        if changed || self.discover.items.is_empty() {
+            self.discover.items = media_service::load_cached_discover(
+                &self.db,
+                &self.settings,
+                MediaCategory::All,
+                self.discover.selected_genre,
+                1,
+            )
+            .unwrap_or_default();
+            if self.background_enabled {
+                self.spawn_discover_fetch(
+                    MediaCategory::All,
+                    self.discover.selected_genre,
+                    1,
+                    false,
+                    false,
+                    egui_ctx.cloned(),
+                );
+            }
+        }
+        if let Some(ctx) = egui_ctx {
+            ctx.request_repaint();
+        }
+    }
+
     fn reset_zoom_layer_transform(&self, ctx: &egui::Context, epoch: u64) {
         ctx.set_transform_layer(
             egui::LayerId::new(
@@ -814,6 +857,280 @@ impl CineVaultApp {
         self.reset_zoom_layer_transform(ctx, self.details_scroll_epoch);
         self.details = None;
         self.details_transition = None;
+        self.details_history.clear();
+    }
+
+    fn spawn_details_fetch(&self, item: MediaItem, egui_ctx: Option<egui::Context>) {
+        let client = self.client.clone();
+        let db = self.db.clone();
+        let settings = self.settings.clone();
+        let status_index = self.status_index.clone();
+        let tx = self.event_tx.clone();
+
+        self.rt.spawn(async move {
+            let (enriched, providers) =
+                media_service::fetch_full_details(&client, &db, &settings, &item).await;
+            let genre = MediaGenre::from_genres(&enriched.genres)
+                .or_else(|| MediaGenre::from_genres(&item.genres));
+            let enriched_tmdb_id = enriched.tmdb_id;
+            let enriched_imdb_id = enriched.imdb_id.clone();
+            let enriched_title = enriched.title.clone();
+            let enriched_media_type = enriched.media_type.clone();
+            let enriched_is_anime =
+                enriched.is_anime || enriched.category() == MediaCategory::Anime;
+
+            let _ = tx.send(AppEvent::DetailsLoaded {
+                item: Box::new(enriched),
+                providers,
+            });
+            if let Some(ctx) = &egui_ctx {
+                ctx.request_repaint();
+            }
+
+            if let Some(g) = genre {
+                match media_service::fetch_similar_by_genre(
+                    &client,
+                    &db,
+                    &settings,
+                    &status_index,
+                    g,
+                    enriched_is_anime,
+                    &enriched_imdb_id,
+                    enriched_tmdb_id,
+                    &enriched_media_type,
+                    12,
+                )
+                .await
+                {
+                    Ok(set) => {
+                        let _ = tx.send(AppEvent::DetailsSimilarLoaded {
+                            seed_tmdb_id: enriched_tmdb_id,
+                            seed_title: enriched_title,
+                            genre: g,
+                            items: set.all,
+                        });
+                    }
+                    Err(err) => {
+                        log::warn!("[DetailsSimilar] Failed to load similar titles: {err}");
+                    }
+                }
+                if let Some(ctx) = &egui_ctx {
+                    ctx.request_repaint();
+                }
+            }
+        });
+    }
+
+    fn restore_details_from_history(
+        &mut self,
+        prev_item: MediaItem,
+        egui_ctx: Option<&egui::Context>,
+    ) {
+        let prev_epoch = self.details_scroll_epoch;
+        let screen = egui_ctx
+            .map(egui::Context::content_rect)
+            .unwrap_or_else(|| Rect::from_min_size(Pos2::ZERO, Vec2::new(412.0, 915.0)));
+        let (return_anchor_rect, return_anchor_rounding, has_real_anchor) = self
+            .details_transition
+            .as_ref()
+            .map(|t| (t.return_anchor_rect, t.return_anchor_rounding, t.has_real_anchor))
+            .unwrap_or_else(|| (fallback_details_anchor(screen), 10.0, false));
+
+        if let Some(ctx) = egui_ctx {
+            self.reset_zoom_layer_transform(ctx, prev_epoch);
+            ctx.memory_mut(|m| {
+                if let Some(id) = m.focused() {
+                    m.surrender_focus(id);
+                }
+            });
+        }
+
+        self.details_scroll_epoch = self.details_scroll_epoch.wrapping_add(1);
+        self.details_scroll_to_top = true;
+        let existing = self
+            .db
+            .get_entry_by_identity(
+                0,
+                prev_item.tmdb_id,
+                &prev_item.media_type,
+                &prev_item.imdb_id,
+                &prev_item.title,
+                &prev_item.release_year,
+            )
+            .ok()
+            .flatten();
+        let fallback_providers =
+            media_service::build_fallback_providers(&prev_item, &self.settings.streaming_region);
+        let poster_url = pick_transition_poster_url(&prev_item);
+        self.details = Some(DetailsState::open(
+            prev_item.clone(),
+            existing,
+            fallback_providers,
+        ));
+        self.details_transition = Some(DetailsTransition {
+            phase: DetailsTransitionPhase::Settled,
+            return_anchor_rect,
+            return_anchor_rounding,
+            active_anchor_rect: return_anchor_rect,
+            active_anchor_rounding: return_anchor_rounding,
+            poster_url,
+            start_progress: 1.0,
+            started_at: Instant::now(),
+            has_real_anchor,
+        });
+        if let Some(ctx) = egui_ctx {
+            ctx.request_repaint();
+        }
+        if self.background_enabled {
+            self.spawn_details_fetch(prev_item, egui_ctx.cloned());
+        }
+    }
+
+    fn step_back_from_details(&mut self, egui_ctx: Option<&egui::Context>) {
+        if self
+            .details_transition
+            .as_ref()
+            .is_some_and(|t| t.phase == DetailsTransitionPhase::Closing)
+        {
+            return;
+        }
+        if let Some(prev_item) = self.details_history.pop() {
+            self.restore_details_from_history(prev_item, egui_ctx);
+        } else if let Some(ctx) = egui_ctx {
+            self.begin_close_details(ctx);
+        } else {
+            self.details = None;
+            self.details_transition = None;
+            self.details_history.clear();
+        }
+    }
+
+    /// True when pressing Android system Back should be intercepted inside CineVault.
+    pub fn can_go_back(&self) -> bool {
+        self.update_modal.is_some()
+            || self.status_sheet_item.is_some()
+            || self.library_state.sort_menu_open
+            || self.details.is_some()
+            || self.search_page.open
+            || (self.active_tab == ActiveTab::Discover && self.trending_list_open)
+            || self.active_tab == ActiveTab::Settings
+            || self.active_tab == ActiveTab::Library
+            || (self.active_tab == ActiveTab::Discover
+                && self.discover.selected_category != MediaCategory::All)
+    }
+
+    fn has_transient_back_target(&self, ctx: &egui::Context) -> bool {
+        let region_menu_open = self.active_tab == ActiveTab::Settings
+            && ctx
+                .data(|d| d.get_temp::<bool>(egui::Id::unique("settings_region_menu_open")))
+                .unwrap_or(false);
+        let has_focus = ctx.memory(|m| m.focused().is_some());
+        region_menu_open || has_focus
+    }
+
+    /// Process one Back action in strict topmost-to-root order.
+    /// Returns `true` if handled internally, or `false` when already at the Discover root.
+    pub fn handle_back_navigation(&mut self, egui_ctx: Option<&egui::Context>) -> bool {
+        // 1. Topmost modals, sheets, and popup menus
+        if let Some(modal) = &mut self.update_modal {
+            if matches!(modal.phase, UpdateModalPhase::Downloading { .. }) {
+                if let Some(flag) = &modal.cancel_flag {
+                    flag.store(true, AtomicOrdering::Relaxed);
+                }
+                modal.cancel_flag = None;
+                modal.phase = UpdateModalPhase::Prompt;
+            } else {
+                self.update_modal = None;
+            }
+            if let Some(ctx) = egui_ctx {
+                ctx.request_repaint();
+            }
+            return true;
+        }
+        if self.status_sheet_item.is_some() {
+            self.status_sheet_item = None;
+            if let Some(ctx) = egui_ctx {
+                ctx.request_repaint();
+            }
+            return true;
+        }
+        if self.library_state.sort_menu_open {
+            self.library_state.sort_menu_open = false;
+            if let Some(ctx) = egui_ctx {
+                ctx.request_repaint();
+            }
+            return true;
+        }
+        if let Some(ctx) = egui_ctx
+            && self.active_tab == ActiveTab::Settings
+        {
+            let region_menu_id = egui::Id::unique("settings_region_menu_open");
+            let open = ctx
+                .data(|d| d.get_temp::<bool>(region_menu_id))
+                .unwrap_or(false);
+            if open {
+                ctx.data_mut(|d| {
+                    d.insert_temp(region_menu_id, false);
+                });
+                ctx.request_repaint();
+                return true;
+            }
+        }
+
+        // 2. Focused text input / IME keyboard
+        if let Some(ctx) = egui_ctx {
+            let focused_id = ctx.memory(|m| m.focused());
+            if let Some(id) = focused_id {
+                ctx.memory_mut(|m| m.surrender_focus(id));
+                ctx.request_repaint();
+                return true;
+            }
+        }
+
+        // 3. DetailsView (nested history first, then smooth container-transform close)
+        if self.details.is_some() {
+            self.step_back_from_details(egui_ctx);
+            return true;
+        }
+
+        // 4. Dedicated Search page
+        if self.search_page.open {
+            self.close_search_page();
+            if let Some(ctx) = egui_ctx {
+                ctx.request_repaint();
+            }
+            return true;
+        }
+
+        // 5. Trending & Popular / "See All" list
+        if self.active_tab == ActiveTab::Discover && self.trending_list_open {
+            self.trending_list_open = false;
+            if let Some(ctx) = egui_ctx {
+                ctx.request_repaint();
+            }
+            return true;
+        }
+
+        // 6. Settings (return to originating tab)
+        if self.active_tab == ActiveTab::Settings {
+            self.active_tab = self.last_non_settings_tab;
+            if let Some(ctx) = egui_ctx {
+                ctx.request_repaint();
+            }
+            return true;
+        }
+
+        // 7. Other bottom-nav tabs (My Library, Movies, Web Series, Anime) -> Discover (All)
+        if self.active_tab == ActiveTab::Library
+            || (self.active_tab == ActiveTab::Discover
+                && self.discover.selected_category != MediaCategory::All)
+        {
+            self.switch_to_discover_home(egui_ctx);
+            return true;
+        }
+
+        // 8. Root Discover screen
+        false
     }
 
     #[cfg(test)]
@@ -842,6 +1159,15 @@ impl CineVaultApp {
         egui_ctx: Option<egui::Context>,
     ) {
         let prev_epoch = self.details_scroll_epoch;
+        let is_closing = self
+            .details_transition
+            .as_ref()
+            .is_some_and(|t| t.phase == DetailsTransitionPhase::Closing);
+        if !is_closing
+            && let Some(cur_det) = &self.details
+        {
+            self.details_history.push(cur_det.item.clone());
+        }
         let existing_return = if self.details.is_some() {
             self.details_transition
                 .as_ref()
@@ -909,63 +1235,7 @@ impl CineVaultApp {
             ctx.request_repaint();
         }
 
-        let client = self.client.clone();
-        let db = self.db.clone();
-        let settings = self.settings.clone();
-        let status_index = self.status_index.clone();
-        let tx = self.event_tx.clone();
-
-        self.rt.spawn(async move {
-            let (enriched, providers) =
-                media_service::fetch_full_details(&client, &db, &settings, &item).await;
-            let genre = MediaGenre::from_genres(&enriched.genres)
-                .or_else(|| MediaGenre::from_genres(&item.genres));
-            let enriched_tmdb_id = enriched.tmdb_id;
-            let enriched_imdb_id = enriched.imdb_id.clone();
-            let enriched_title = enriched.title.clone();
-            let enriched_media_type = enriched.media_type.clone();
-            let enriched_is_anime = enriched.is_anime || enriched.category() == MediaCategory::Anime;
-
-            let _ = tx.send(AppEvent::DetailsLoaded {
-                item: Box::new(enriched),
-                providers,
-            });
-            if let Some(ctx) = &egui_ctx {
-                ctx.request_repaint();
-            }
-
-            if let Some(g) = genre {
-                match media_service::fetch_similar_by_genre(
-                    &client,
-                    &db,
-                    &settings,
-                    &status_index,
-                    g,
-                    enriched_is_anime,
-                    &enriched_imdb_id,
-                    enriched_tmdb_id,
-                    &enriched_media_type,
-                    12,
-                )
-                .await
-                {
-                    Ok(set) => {
-                        let _ = tx.send(AppEvent::DetailsSimilarLoaded {
-                            seed_tmdb_id: enriched_tmdb_id,
-                            seed_title: enriched_title,
-                            genre: g,
-                            items: set.all,
-                        });
-                    }
-                    Err(err) => {
-                        log::warn!("[DetailsSimilar] Failed to load similar titles: {err}");
-                    }
-                }
-                if let Some(ctx) = &egui_ctx {
-                    ctx.request_repaint();
-                }
-            }
-        });
+        self.spawn_details_fetch(item, egui_ctx);
     }
 
     fn spawn_imdb_refresh(&self, egui_ctx: Option<egui::Context>) {
@@ -1539,6 +1809,7 @@ impl CineVaultApp {
         while let Ok(sig) = self.lifecycle_rx.try_recv() {
             match sig {
                 LifecycleSignal::Resume => {
+                    android_bridge::reset_back_intercept_cache();
                     if self.drive_tokens.is_some() && self.settings.google_drive_auto_sync {
                         self.spawn_drive_sync(Some(ctx.clone()));
                     }
@@ -1910,7 +2181,7 @@ impl CineVaultApp {
     }
 
     fn render_bottom_nav(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, bottom_inset_dp: f32) {
-        let bottom_pad = 4 + bottom_inset_dp.round().clamp(0.0, 48.0) as i8;
+        let bottom_pad = 4 + bottom_inset_dp.round().clamp(0.0, 96.0) as i8;
         let nav_bg = theme::BG_WINDOW; // #080A0F
 
         let mut switch_discover_cat: Option<MediaCategory> = None;
@@ -2104,6 +2375,24 @@ impl eframe::App for CineVaultApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if !self.back_repaint_ctx_registered {
+            android_bridge::register_back_repaint_ctx(&ctx);
+            self.back_repaint_ctx_registered = true;
+        }
+        if android_bridge::take_pending_back_press() {
+            if !self.handle_back_navigation(Some(&ctx)) {
+                android_bridge::move_task_to_back();
+            }
+        } else {
+            #[cfg(not(target_os = "android"))]
+            {
+                let back_key = ctx.input(|i| i.key_pressed(egui::Key::BrowserBack));
+                let esc_key = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+                if back_key || esc_key {
+                    let _ = self.handle_back_navigation(Some(&ctx));
+                }
+            }
+        }
         let insets = android_bridge::safe_area_insets();
         let ppp = ctx.pixels_per_point();
         let top_pad = insets.top_dp(ppp);
@@ -2147,6 +2436,7 @@ impl eframe::App for CineVaultApp {
                         let epoch = self.details_scroll_epoch;
                         self.details = None;
                         self.details_transition = None;
+                        self.details_history.clear();
                         self.reset_zoom_layer_transform(&ctx, epoch);
                     } else {
                         let frame = compute_details_transition_frame(
@@ -2308,7 +2598,7 @@ impl eframe::App for CineVaultApp {
                             ) {
                                 match det_act {
                                     DetailsAction::Back => {
-                                        self.begin_close_details(&ctx);
+                                        self.step_back_from_details(Some(&ctx));
                                     }
                                     DetailsAction::OpenDetails(next_item, origin) => {
                                         self.open_details_from_origin(
@@ -3040,6 +3330,9 @@ impl eframe::App for CineVaultApp {
                 }
             }
         }
+
+        let intercept_back = self.can_go_back() || self.has_transient_back_target(&ctx);
+        android_bridge::set_back_intercept_enabled(intercept_back);
     }
 }
 
@@ -3745,6 +4038,221 @@ mod tests {
         close_out.textures_delta.clear();
         assert!(app.details.is_none());
         assert!(app.details_transition.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn back_navigation_priority_order_reaches_root_cleanly() {
+        let dir = std::env::temp_dir().join("cinevault_back_priority_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = AppPaths::from_base_dir(&dir);
+        paths.ensure_dirs().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let mut app = CineVaultApp::with_parts(paths, db, None, false);
+
+        let item = MediaItem {
+            tmdb_id: 501,
+            media_type: "movie".into(),
+            title: "Priority Movie".into(),
+            ..Default::default()
+        };
+        let release = UpdateRelease {
+            tag_name: "v9.9.9".into(),
+            version: "9.9.9".into(),
+            name: "CineVault 9.9.9".into(),
+            body: "Test update".into(),
+            published_at: "2026-12-28T00:00:00Z".into(),
+            html_url: "https://example.com".into(),
+            apk_download_url: None,
+            apk_asset_name: None,
+            apk_size: 0,
+            apk_sha256: None,
+        };
+
+        app.active_tab = ActiveTab::Library;
+        app.last_non_settings_tab = ActiveTab::Library;
+        app.trending_list_open = true;
+        app.search_page.open = true;
+        app.open_details_for(item.clone(), None);
+        app.library_state.sort_menu_open = true;
+        app.status_sheet_item = Some(item);
+        app.update_modal = Some(UpdateModalState::new(release, None));
+
+        assert!(app.can_go_back());
+
+        // 1. Dismiss update_modal
+        assert!(app.handle_back_navigation(None));
+        assert!(app.update_modal.is_none());
+        assert!(app.status_sheet_item.is_some());
+
+        // 2. Dismiss status_sheet_item
+        assert!(app.handle_back_navigation(None));
+        assert!(app.status_sheet_item.is_none());
+        assert!(app.library_state.sort_menu_open);
+
+        // 3. Dismiss library sort menu
+        assert!(app.handle_back_navigation(None));
+        assert!(!app.library_state.sort_menu_open);
+        assert!(app.details.is_some());
+
+        // 4. Close Details
+        assert!(app.handle_back_navigation(None));
+        assert!(app.details.is_none());
+        assert!(app.search_page.open);
+
+        // 5. Close Search page
+        assert!(app.handle_back_navigation(None));
+        assert!(!app.search_page.open);
+        assert_eq!(app.active_tab, ActiveTab::Library);
+
+        // 6. From Library -> Discover (All) (clears trending_list_open as well)
+        assert!(app.handle_back_navigation(None));
+        assert_eq!(app.active_tab, ActiveTab::Discover);
+        assert_eq!(app.discover.selected_category, MediaCategory::All);
+        assert!(!app.trending_list_open);
+
+        // 7. Trending list open on Discover -> closes trending_list_open before root
+        app.trending_list_open = true;
+        assert!(app.can_go_back());
+        assert!(app.handle_back_navigation(None));
+        assert!(!app.trending_list_open);
+
+        // 8. At root Discover -> returns false and can_go_back() == false
+        assert!(!app.can_go_back());
+        assert!(!app.handle_back_navigation(None));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn back_navigation_nested_details_history_and_anchor_preservation() {
+        let dir = std::env::temp_dir().join("cinevault_back_nested_details_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = AppPaths::from_base_dir(&dir);
+        paths.ensure_dirs().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let mut app = CineVaultApp::with_parts(paths, db, None, false);
+
+        let item_a = MediaItem {
+            tmdb_id: 601,
+            media_type: "movie".into(),
+            title: "Item A".into(),
+            ..Default::default()
+        };
+        let item_b = MediaItem {
+            tmdb_id: 602,
+            media_type: "movie".into(),
+            title: "Item B".into(),
+            ..Default::default()
+        };
+
+        let anchor_a = Rect::from_min_size(Pos2::new(20.0, 200.0), Vec2::new(110.0, 165.0));
+        let anchor_b = Rect::from_min_size(Pos2::new(180.0, 500.0), Vec2::new(100.0, 150.0));
+
+        app.open_details_from_rect(item_a, Some(anchor_a), 10.0, None);
+        assert!(app.details_history.is_empty());
+
+        app.open_details_from_rect(item_b, Some(anchor_b), 10.0, None);
+        assert_eq!(app.details_history.len(), 1);
+        assert_eq!(app.details.as_ref().unwrap().item.title, "Item B");
+        assert_eq!(
+            app.details_transition.as_ref().unwrap().return_anchor_rect,
+            anchor_a
+        );
+
+        let epoch_before_back = app.details_scroll_epoch;
+        // Back pops Item B and restores Item A preserving return_anchor_rect
+        assert!(app.handle_back_navigation(None));
+        assert!(app.details_history.is_empty());
+        assert_eq!(app.details.as_ref().unwrap().item.title, "Item A");
+        assert_eq!(
+            app.details_transition.as_ref().unwrap().return_anchor_rect,
+            anchor_a
+        );
+        assert!(app.details_scroll_to_top);
+        assert_eq!(app.details_scroll_epoch, epoch_before_back.wrapping_add(1));
+
+        // Second Back closes Details cleanly
+        assert!(app.handle_back_navigation(None));
+        assert!(app.details.is_none());
+        assert!(!app.can_go_back());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn back_navigation_settings_tabs_and_search_return() {
+        let dir = std::env::temp_dir().join("cinevault_back_settings_tabs_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = AppPaths::from_base_dir(&dir);
+        paths.ensure_dirs().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let mut app = CineVaultApp::with_parts(paths, db, None, false);
+
+        // Library -> Settings -> Back -> Library -> Back -> Discover (All)
+        app.active_tab = ActiveTab::Library;
+        app.last_non_settings_tab = ActiveTab::Library;
+        app.active_tab = ActiveTab::Settings;
+        assert!(app.can_go_back());
+        assert!(app.handle_back_navigation(None));
+        assert_eq!(app.active_tab, ActiveTab::Library);
+        assert!(app.handle_back_navigation(None));
+        assert_eq!(app.active_tab, ActiveTab::Discover);
+        assert_eq!(app.discover.selected_category, MediaCategory::All);
+        assert!(!app.can_go_back());
+
+        // Movies, Web Series, Anime tabs -> Back -> Discover (All)
+        for cat in [MediaCategory::Movie, MediaCategory::WebSeries, MediaCategory::Anime] {
+            app.active_tab = ActiveTab::Discover;
+            app.discover.selected_category = cat;
+            assert!(app.can_go_back());
+            assert!(app.handle_back_navigation(None));
+            assert_eq!(app.active_tab, ActiveTab::Discover);
+            assert_eq!(app.discover.selected_category, MediaCategory::All);
+            assert!(!app.can_go_back());
+        }
+
+        // Search page opened from Library -> Back closes Search and stays on Library
+        app.active_tab = ActiveTab::Library;
+        app.search_page.open = true;
+        assert!(app.can_go_back());
+        assert!(app.handle_back_navigation(None));
+        assert!(!app.search_page.open);
+        assert_eq!(app.active_tab, ActiveTab::Library);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn android_back_queue_and_focus_dismissal() {
+        while android_bridge::take_pending_back_press() {}
+        android_bridge::push_pending_back_press();
+        android_bridge::push_pending_back_press();
+        assert!(android_bridge::take_pending_back_press());
+        assert!(android_bridge::take_pending_back_press());
+        assert!(!android_bridge::take_pending_back_press());
+
+        let dir = std::env::temp_dir().join("cinevault_back_focus_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = AppPaths::from_base_dir(&dir);
+        paths.ensure_dirs().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let ctx = egui::Context::default();
+        let mut app = CineVaultApp::with_parts(paths, db, Some(ctx.clone()), false);
+
+        // With Search open and input focused, first Back only surrenders focus
+        app.search_page.open = true;
+        let input_id = egui::Id::unique("dedicated_search_page_input");
+        ctx.memory_mut(|m| m.request_focus(input_id));
+        assert!(ctx.memory(|m| m.focused().is_some()));
+        assert!(app.handle_back_navigation(Some(&ctx)));
+        assert!(app.search_page.open);
+        assert!(ctx.memory(|m| m.focused().is_none()));
+
+        // Second Back closes Search
+        assert!(app.handle_back_navigation(Some(&ctx)));
+        assert!(!app.search_page.open);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
