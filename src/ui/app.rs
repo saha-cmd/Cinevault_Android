@@ -1791,7 +1791,14 @@ impl CineVaultApp {
                         {
                             enriched.hero_backdrop_url = Some(prev_bg);
                         }
-                        media_service::apply_resolved_cinejoy_url(&mut providers, &enriched);
+                        let season = u32::try_from(det.draft.current_season.max(1)).ok();
+                        let episode = u32::try_from(det.draft.current_episode.max(1)).ok();
+                        media_service::apply_resolved_cinejoy_watch_url(
+                            &mut providers,
+                            &enriched,
+                            season,
+                            episode,
+                        );
                         det.apply_enriched(enriched, providers);
                     }
                 }
@@ -1819,13 +1826,19 @@ impl CineVaultApp {
                             {
                                 det.item.resolved_tmdb_id = Some(id);
                             }
-                            media_service::apply_resolved_cinejoy_url(
+                            let season = u32::try_from(det.draft.current_season.max(1)).ok();
+                            let episode = u32::try_from(det.draft.current_episode.max(1)).ok();
+                            media_service::apply_resolved_cinejoy_watch_url(
                                 &mut det.providers,
                                 &det.item,
+                                season,
+                                episode,
                             );
-                            final_url = media_service::build_cinejoy_url(
+                            final_url = media_service::build_cinejoy_watch_url(
                                 &det.item,
                                 det.item.resolved_tmdb_id,
+                                season,
+                                episode,
                             );
                             log_title = det.item.title.clone();
                             log_year = det.item.release_year.clone();
@@ -2976,14 +2989,23 @@ impl eframe::App for CineVaultApp {
                                     }
                                     DetailsAction::OpenCinejoy => {
                                         if let Some(det) = &mut self.details {
-                                            let url = media_service::build_cinejoy_url(
+                                            let season =
+                                                u32::try_from(det.draft.current_season.max(1)).ok();
+                                            let episode =
+                                                u32::try_from(det.draft.current_episode.max(1))
+                                                    .ok();
+                                            let url = media_service::build_cinejoy_watch_url(
                                                 &det.item,
                                                 det.item.resolved_tmdb_id,
+                                                season,
+                                                episode,
                                             );
                                             if url != "https://cinejoy.pk/" {
-                                                media_service::apply_resolved_cinejoy_url(
+                                                media_service::apply_resolved_cinejoy_watch_url(
                                                     &mut det.providers,
                                                     &det.item,
+                                                    season,
+                                                    episode,
                                                 );
                                                 log::info!(
                                                     "[Cinejoy] Opening URL: {} | title=\"{}\" year=\"{}\" imdb=\"{}\" stored_tmdb={} resolved_tmdb={:?}",
@@ -3028,8 +3050,8 @@ impl eframe::App for CineVaultApp {
                                                         .flatten();
                                                     }
                                                     let final_url =
-                                                        media_service::build_cinejoy_url(
-                                                            &cj_item, resolved,
+                                                        media_service::build_cinejoy_watch_url(
+                                                            &cj_item, resolved, season, episode,
                                                         );
                                                     let _ = tx_cj.send(
                                                         AppEvent::CinejoyLinkResolved {

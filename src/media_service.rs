@@ -2446,12 +2446,18 @@ pub async fn resolve_clean_hero_backdrop(
     None
 }
 
-/// Update ONLY the `"Cinejoy"` provider link in place using `item.resolved_tmdb_id`.
-pub fn apply_resolved_cinejoy_url(providers: &mut WatchProvidersResult, item: &MediaItem) {
+/// Update ONLY the `"Cinejoy"` provider link in place using `item.resolved_tmdb_id`
+/// and optional tracked season/episode.
+pub fn apply_resolved_cinejoy_watch_url(
+    providers: &mut WatchProvidersResult,
+    item: &MediaItem,
+    season: Option<u32>,
+    episode: Option<u32>,
+) {
     if !matches!(item.category(), MediaCategory::Movie | MediaCategory::WebSeries) {
         return;
     }
-    let url = build_cinejoy_url(item, item.resolved_tmdb_id);
+    let url = build_cinejoy_watch_url(item, item.resolved_tmdb_id, season, episode);
     if let Some(existing) = providers
         .flatrate
         .iter_mut()
@@ -2461,62 +2467,39 @@ pub fn apply_resolved_cinejoy_url(providers: &mut WatchProvidersResult, item: &M
     }
 }
 
-/// Extract the first contiguous 4 ASCII digits from a year/date string.
-pub fn extract_four_digit_year(raw: &str) -> Option<&str> {
-    let bytes = raw.as_bytes();
-    if bytes.len() < 4 {
-        return None;
-    }
-    for i in 0..=bytes.len() - 4 {
-        if bytes[i..i + 4].iter().all(|b| b.is_ascii_digit()) {
-            return raw.get(i..i + 4);
-        }
-    }
-    None
+/// Update ONLY the `"Cinejoy"` provider link in place using `item.resolved_tmdb_id`.
+pub fn apply_resolved_cinejoy_url(providers: &mut WatchProvidersResult, item: &MediaItem) {
+    apply_resolved_cinejoy_watch_url(providers, item, None, None);
 }
 
-/// Build a lowercase hyphen-separated ASCII slug matching `cinejoy.pk` URL conventions.
-pub fn slugify_cinejoy_title(title: &str) -> String {
-    let mut out = String::with_capacity(title.len());
-    let mut pending_dash = false;
-    for ch in title.chars() {
-        if ch == '\'' || ch == '\u{2019}' {
-            continue;
-        }
-        if ch.is_ascii_alphanumeric() {
-            if pending_dash && !out.is_empty() {
-                out.push('-');
-            }
-            out.push(ch.to_ascii_lowercase());
-            pending_dash = false;
-        } else {
-            pending_dash = true;
-        }
-    }
-    out
-}
-
-/// Build the direct `cinejoy.pk` title URL when a real TMDB ID, slug, and 4-digit year are known.
+/// Build the direct `cinejoy.pk` video player URL when a real TMDB ID is known.
 /// Never leaks synthetic (`>= 100_000_000`) IDs; falls back cleanly to `"https://cinejoy.pk/"`.
-pub fn build_cinejoy_url(item: &MediaItem, real_tmdb_id: Option<i64>) -> String {
+pub fn build_cinejoy_watch_url(
+    item: &MediaItem,
+    real_tmdb_id: Option<i64>,
+    season: Option<u32>,
+    episode: Option<u32>,
+) -> String {
     let resolved_id = real_tmdb_id
         .filter(|&id| crate::models::is_real_tmdb_id(id))
         .or_else(|| crate::models::is_real_tmdb_id(item.tmdb_id).then_some(item.tmdb_id));
-    let kind = if item.media_type.trim().eq_ignore_ascii_case("tv")
+    let Some(id) = resolved_id else {
+        return "https://cinejoy.pk/".to_string();
+    };
+    if item.media_type.trim().eq_ignore_ascii_case("tv")
         || item.category() == MediaCategory::WebSeries
     {
-        "series"
+        let s = season.filter(|&v| v > 0).unwrap_or(1);
+        let e = episode.filter(|&v| v > 0).unwrap_or(1);
+        format!("https://cinejoy.pk/watch/tv/{id}/{s}/{e}")
     } else {
-        "movie"
-    };
-    let slug = slugify_cinejoy_title(&item.title);
-    let year = extract_four_digit_year(&item.release_year);
-
-    if let (Some(id), false, Some(yr)) = (resolved_id, slug.is_empty(), year) {
-        format!("https://cinejoy.pk/{kind}/{id}-{slug}-{yr}")
-    } else {
-        "https://cinejoy.pk/".to_string()
+        format!("https://cinejoy.pk/watch/movie/{id}")
     }
+}
+
+/// Build the direct `cinejoy.pk` player URL using default Season 1 Episode 1 for series.
+pub fn build_cinejoy_url(item: &MediaItem, real_tmdb_id: Option<i64>) -> String {
+    build_cinejoy_watch_url(item, real_tmdb_id, None, None)
 }
 
 pub fn build_fallback_providers(item: &MediaItem, region: &str) -> WatchProvidersResult {
@@ -4692,46 +4675,37 @@ mod tests {
     }
 
     #[test]
-    fn cinejoy_slug_and_year_extraction_match_live_urls() {
-        assert_eq!(slugify_cinejoy_title("Extraction"), "extraction");
-        assert_eq!(
-            slugify_cinejoy_title("Spider-Man: Across the Spider-Verse"),
-            "spider-man-across-the-spider-verse"
-        );
-        assert_eq!(
-            slugify_cinejoy_title("The Lord of the Rings: The Rings of Power"),
-            "the-lord-of-the-rings-the-rings-of-power"
-        );
-        assert_eq!(slugify_cinejoy_title("12 12 12"), "12-12-12");
-        assert_eq!(
-            slugify_cinejoy_title("Chor Nikal Ke Bhaga 2"),
-            "chor-nikal-ke-bhaga-2"
-        );
-        assert_eq!(slugify_cinejoy_title("Schindler's List"), "schindlers-list");
-        assert_eq!(
-            slugify_cinejoy_title("Schindler\u{2019}s List"),
-            "schindlers-list"
-        );
-        assert_eq!(extract_four_digit_year("2020-04-24"), Some("2020"));
-        assert_eq!(extract_four_digit_year("2026"), Some("2026"));
-        assert_eq!(extract_four_digit_year("TBA"), None);
-        assert_eq!(extract_four_digit_year(""), None);
-    }
-
-    #[test]
-    fn cinejoy_url_builder_handles_real_synthetic_series_and_fallbacks() {
-        let extraction = MediaItem {
-            tmdb_id: 545609,
+    fn cinejoy_watch_url_builder_handles_movie_tv_missing_year_and_fallbacks() {
+        // 1. Off the Grid with stored tmdb_id = 0 and resolved_tmdb_id = Some(1273131)
+        let off_the_grid = MediaItem {
+            tmdb_id: 0,
             media_type: "movie".into(),
-            title: "Extraction".into(),
-            release_year: "2020-04-24".into(),
+            title: "Off the Grid".into(),
+            release_year: "2025".into(),
+            resolved_tmdb_id: Some(1273131),
             ..Default::default()
         };
         assert_eq!(
-            build_cinejoy_url(&extraction, Some(545609)),
-            "https://cinejoy.pk/movie/545609-extraction-2020"
+            build_cinejoy_watch_url(&off_the_grid, off_the_grid.resolved_tmdb_id, None, None),
+            "https://cinejoy.pk/watch/movie/1273131"
+        );
+        assert_eq!(off_the_grid.tmdb_id, 0);
+
+        // 2. Movie with missing release_year still builds direct watch URL
+        let missing_year = MediaItem {
+            tmdb_id: 545609,
+            media_type: "movie".into(),
+            title: "Extraction".into(),
+            release_year: String::new(),
+            resolved_tmdb_id: Some(545609),
+            ..Default::default()
+        };
+        assert_eq!(
+            build_cinejoy_url(&missing_year, missing_year.resolved_tmdb_id),
+            "https://cinejoy.pk/watch/movie/545609"
         );
 
+        // 3. Synthetic ID without resolved_tmdb_id falls back safely to homepage
         let synthetic_extraction = MediaItem {
             tmdb_id: 100545609,
             media_type: "movie".into(),
@@ -4741,38 +4715,34 @@ mod tests {
         };
         assert_eq!(
             build_cinejoy_url(&synthetic_extraction, Some(545609)),
-            "https://cinejoy.pk/movie/545609-extraction-2020"
+            "https://cinejoy.pk/watch/movie/545609"
         );
-        // Never leak synthetic ID when real_tmdb_id is unknown
         assert_eq!(
             build_cinejoy_url(&synthetic_extraction, None),
             "https://cinejoy.pk/"
         );
-        // Stored item.tmdb_id remains synthetic and untouched
         assert_eq!(synthetic_extraction.tmdb_id, 100545609);
 
-        let raised = MediaItem {
+        // 4. Web Series with explicit S2E10 and default S1E1 fallback
+        let series = MediaItem {
             tmdb_id: 100999999,
             media_type: "tv".into(),
-            title: "Raised by Wolves".into(),
-            release_year: "2020".into(),
+            title: "Severance".into(),
+            release_year: "2022".into(),
+            resolved_tmdb_id: Some(259909),
             ..Default::default()
         };
         assert_eq!(
-            build_cinejoy_url(&raised, Some(85723)),
-            "https://cinejoy.pk/series/85723-raised-by-wolves-2020"
+            build_cinejoy_watch_url(&series, series.resolved_tmdb_id, Some(2), Some(10)),
+            "https://cinejoy.pk/watch/tv/259909/2/10"
         );
-
-        let missing_year = MediaItem {
-            tmdb_id: 545609,
-            media_type: "movie".into(),
-            title: "Extraction".into(),
-            release_year: String::new(),
-            ..Default::default()
-        };
         assert_eq!(
-            build_cinejoy_url(&missing_year, Some(545609)),
-            "https://cinejoy.pk/"
+            build_cinejoy_watch_url(&series, series.resolved_tmdb_id, None, None),
+            "https://cinejoy.pk/watch/tv/259909/1/1"
+        );
+        assert_eq!(
+            build_cinejoy_watch_url(&series, series.resolved_tmdb_id, Some(0), Some(0)),
+            "https://cinejoy.pk/watch/tv/259909/1/1"
         );
     }
 
@@ -4798,7 +4768,7 @@ mod tests {
         assert_eq!(find_link("Vidbox"), "https://vidbox.to/search?q=Extraction");
         assert_eq!(
             find_link("Cinejoy"),
-            "https://cinejoy.pk/movie/545609-extraction-2020"
+            "https://cinejoy.pk/watch/movie/545609"
         );
         assert_eq!(find_link("IMDb"), "https://www.imdb.com/title/tt8936646/");
         assert_eq!(
@@ -4897,7 +4867,7 @@ mod tests {
         };
         assert_eq!(
             build_cinejoy_url(&item, item.resolved_tmdb_id),
-            "https://cinejoy.pk/movie/545609-extraction-2020"
+            "https://cinejoy.pk/watch/movie/545609"
         );
         assert_eq!(item.tmdb_id, 0);
 
@@ -4931,7 +4901,7 @@ mod tests {
                 .find(|p| p.provider_name == "Cinejoy")
                 .unwrap()
                 .link,
-            "https://cinejoy.pk/movie/545609-extraction-2020"
+            "https://cinejoy.pk/watch/movie/545609"
         );
         assert_eq!(
             prov.flatrate
@@ -4949,7 +4919,7 @@ mod tests {
                 .find(|p| p.provider_name == "Cinejoy")
                 .unwrap()
                 .link,
-            "https://cinejoy.pk/movie/545609-extraction-2020"
+            "https://cinejoy.pk/watch/movie/545609"
         );
         assert_eq!(
             prov.flatrate
@@ -4981,7 +4951,7 @@ mod tests {
         assert_eq!(movie_names, vec!["Cinejoy", "Net11", "Vidbox"]);
         assert_eq!(
             movie_prov.flatrate[0].link,
-            "https://cinejoy.pk/movie/545609-extraction-2020"
+            "https://cinejoy.pk/watch/movie/545609"
         );
 
         let series = MediaItem {
@@ -5002,7 +4972,7 @@ mod tests {
         assert_eq!(series_names, vec!["Cinejoy", "Net11", "Vidbox"]);
         assert_eq!(
             series_prov.flatrate[0].link,
-            "https://cinejoy.pk/series/85723-raised-by-wolves-2020"
+            "https://cinejoy.pk/watch/tv/85723/1/1"
         );
 
         let anime = MediaItem {
