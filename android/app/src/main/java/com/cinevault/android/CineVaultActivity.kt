@@ -60,10 +60,13 @@ class CineVaultActivity : NativeActivity() {
     @Volatile private var backInterceptEnabled: Boolean = false
     private var backCallbackRegistered: Boolean = false
     private var backInvokedCallback: Any? = null
+    private var lastLoggedTopInset: Int = -1
+    private var lastLoggedBottomInset: Int = -1
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         WindowCompat.setDecorFitsSystemWindows(window, false)
+        applySystemBarsStyle()
         window?.decorView?.setOnApplyWindowInsetsListener { view, insets ->
             try {
                 val compat = WindowInsetsCompat.toWindowInsetsCompat(insets, view)
@@ -80,6 +83,7 @@ class CineVaultActivity : NativeActivity() {
 
     override fun onResume() {
         super.onResume()
+        applySystemBarsStyle()
         window?.decorView?.let { v ->
             ViewCompat.getRootWindowInsets(v)?.let { updateSafeAreaInsets(it) }
             v.requestApplyInsets()
@@ -102,15 +106,58 @@ class CineVaultActivity : NativeActivity() {
         super.onDestroy()
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            applySystemBarsStyle()
+        }
+    }
+
+    private fun applySystemBarsStyle() {
+        val w = window ?: return
+        w.clearFlags(android.view.WindowManager.LayoutParams.FLAG_FULLSCREEN)
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+            @Suppress("DEPRECATION")
+            w.statusBarColor = android.graphics.Color.TRANSPARENT
+            @Suppress("DEPRECATION")
+            w.navigationBarColor = android.graphics.Color.TRANSPARENT
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            w.isStatusBarContrastEnforced = false
+            w.isNavigationBarContrastEnforced = false
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+            Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM
+        ) {
+            w.attributes = w.attributes.apply {
+                layoutInDisplayCutoutMode =
+                    android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
+        val controller = WindowCompat.getInsetsController(w, w.decorView)
+        controller.show(WindowInsetsCompat.Type.statusBars())
+        controller.isAppearanceLightStatusBars = false
+        controller.isAppearanceLightNavigationBars = false
+    }
+
     private fun updateSafeAreaInsets(compat: WindowInsetsCompat) {
         val bars = compat.getInsets(
             WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
         )
+        val statusBarsIgnoringVis = compat.getInsetsIgnoringVisibility(
+            WindowInsetsCompat.Type.statusBars()
+        )
         val navBarsIgnoringVis = compat.getInsetsIgnoringVisibility(
             WindowInsetsCompat.Type.navigationBars()
         )
+        val topInset = maxOf(bars.top, statusBarsIgnoringVis.top)
         val bottomInset = maxOf(bars.bottom, navBarsIgnoringVis.bottom)
-        cachedSafeAreaInsets = intArrayOf(bars.top, bars.right, bottomInset, bars.left)
+        if (topInset != lastLoggedTopInset || bottomInset != lastLoggedBottomInset) {
+            lastLoggedTopInset = topInset
+            lastLoggedBottomInset = bottomInset
+            Log.d(TAG, "Safe area insets: top=$topInset bottom=$bottomInset")
+        }
+        cachedSafeAreaInsets = intArrayOf(topInset, bars.right, bottomInset, bars.left)
     }
 
     private fun notifyNativeBackPressed() {

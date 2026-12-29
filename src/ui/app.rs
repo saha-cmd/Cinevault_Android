@@ -2839,7 +2839,7 @@ impl eframe::App for CineVaultApp {
                             top: if show_home_top_bar {
                                 10
                             } else {
-                                6 + top_pad.round().clamp(0.0, 48.0) as i8
+                                6 + top_pad.round().clamp(0.0, 64.0) as i8
                             },
                             bottom: 4,
                         }
