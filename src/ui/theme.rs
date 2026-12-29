@@ -119,7 +119,68 @@ pub fn status_pill_colors(status: WatchStatus) -> (Color32, Color32, Color32) {
     }
 }
 
+static HAS_CUSTOM_BOLD_FONT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static LOADED_BOLD_FONT: std::sync::OnceLock<Option<(&'static str, std::sync::Arc<egui::FontData>)>> =
+    std::sync::OnceLock::new();
+
+/// Returns `true` if a dedicated bold system font was loaded into `FontFamily::Name("bold")`.
+pub fn has_custom_bold_font() -> bool {
+    HAS_CUSTOM_BOLD_FONT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Returns a bold `FontId` backed by the registered `"bold"` family (falling back cleanly to proportional).
+pub fn bold_font_id(size: f32) -> egui::FontId {
+    egui::FontId::new(size, egui::FontFamily::Name("bold".into()))
+}
+
+fn load_system_bold_font() -> &'static Option<(&'static str, std::sync::Arc<egui::FontData>)> {
+    LOADED_BOLD_FONT.get_or_init(|| {
+        #[cfg(target_os = "android")]
+        {
+            const CANDIDATES: &[(&str, &str)] = &[
+                ("/system/fonts/Roboto-Bold.ttf", "roboto_bold"),
+                ("/system/fonts/Roboto-Medium.ttf", "roboto_medium"),
+                ("/system/fonts/DroidSans-Bold.ttf", "droidsans_bold"),
+            ];
+            for &(path, name) in CANDIDATES {
+                if let Ok(bytes) = std::fs::read(path)
+                    && !bytes.is_empty()
+                {
+                    HAS_CUSTOM_BOLD_FONT.store(true, std::sync::atomic::Ordering::Relaxed);
+                    log::info!("[Theme] Registered custom bold font from {path}");
+                    return Some((name, std::sync::Arc::new(egui::FontData::from_owned(bytes))));
+                }
+            }
+        }
+        None
+    })
+}
+
+fn ensure_bold_font_registered(ctx: &egui::Context) {
+    let init_id = egui::Id::unique("noir_bold_fonts_init");
+    let already = ctx.data(|d| d.get_temp::<bool>(init_id).unwrap_or(false));
+    if already {
+        return;
+    }
+    let mut fonts = egui::FontDefinitions::default();
+    let mut bold_family = Vec::new();
+    if let Some((name, data)) = load_system_bold_font() {
+        fonts.font_data.insert((*name).to_owned(), data.clone());
+        bold_family.push((*name).to_owned());
+    }
+    if let Some(prop) = fonts.families.get(&egui::FontFamily::Proportional) {
+        bold_family.extend(prop.iter().cloned());
+    }
+    fonts
+        .families
+        .insert(egui::FontFamily::Name("bold".into()), bold_family);
+    ctx.set_fonts(fonts);
+    ctx.data_mut(|d| d.insert_temp(init_id, true));
+}
+
 pub fn apply_noir_gold_theme(ctx: &egui::Context) {
+    ensure_bold_font_registered(ctx);
     let mut visuals = Visuals::dark();
     visuals.panel_fill = BG_WINDOW;
     visuals.window_fill = BG_ELEVATED;

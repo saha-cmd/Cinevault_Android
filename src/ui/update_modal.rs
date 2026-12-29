@@ -52,6 +52,12 @@ pub enum UpdateModalAction {
     Close,
 }
 
+const NOTES_CARD_BG: Color32 = Color32::from_rgb(11, 14, 20); // #0B0E14
+const NOTES_BODY_COLOR: Color32 = Color32::from_rgb(184, 192, 204); // #B8C0CC
+const NOTES_CODE_BG: Color32 = Color32::from_rgb(24, 28, 38); // #181C26
+const NOTES_CODE_FG: Color32 = Color32::from_rgb(226, 232, 240); // #E2E8F0
+const NOTES_HEADING_RULE: Color32 = Color32::from_rgb(30, 34, 45); // #1E222D
+
 fn format_mb(bytes: u64) -> String {
     let mb = bytes as f64 / (1024.0 * 1024.0);
     format!("{mb:.1} MB")
@@ -85,7 +91,7 @@ pub fn render_update_modal(
         });
 
     let modal_w = (screen.width() - 32.0).clamp(280.0, 400.0);
-    let max_notes_h = (screen.height() * 0.30).clamp(110.0, 220.0);
+    let max_notes_h = (screen.height() * 0.34).clamp(130.0, 260.0);
 
     egui::Area::new(egui::Id::unique("update_modal_card"))
         .order(egui::Order::Foreground)
@@ -157,12 +163,13 @@ pub fn render_update_modal(
                             } else {
                                 state.release.body.trim()
                             };
-                            let blocks = parse_release_notes_markdown(raw_notes);
+                            let (blocks, changelog_footer) =
+                                extract_changelog_footer(parse_release_notes_markdown(raw_notes));
                             egui::Frame::NONE
-                                .fill(theme::BG_INPUT)
+                                .fill(NOTES_CARD_BG)
                                 .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
-                                .corner_radius(CornerRadius::same(10))
-                                .inner_margin(egui::Margin::same(10))
+                                .corner_radius(CornerRadius::same(12))
+                                .inner_margin(egui::Margin::symmetric(14, 12))
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
                                     egui::ScrollArea::vertical()
@@ -175,6 +182,65 @@ pub fn render_update_modal(
                                                 action = Some(link_action);
                                             }
                                         });
+                                    if let Some((range_label, compare_url)) = changelog_footer {
+                                        ui.add_space(8.0);
+                                        let rule_w = ui.available_width();
+                                        let (rule_rect, _) = ui.allocate_exact_size(
+                                            Vec2::new(rule_w, 1.0),
+                                            Sense::hover(),
+                                        );
+                                        ui.painter().line_segment(
+                                            [
+                                                Pos2::new(rule_rect.min.x, rule_rect.center().y),
+                                                Pos2::new(rule_rect.max.x, rule_rect.center().y),
+                                            ],
+                                            Stroke::new(1.0, theme::BORDER_SUBTLE),
+                                        );
+                                        ui.add_space(7.0);
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                egui::RichText::new("Full Changelog")
+                                                    .color(theme::TEXT_MUTED)
+                                                    .size(11.8),
+                                            );
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    let (arrow_rect, arrow_resp) = ui
+                                                        .allocate_exact_size(
+                                                            Vec2::splat(13.0),
+                                                            Sense::click(),
+                                                        );
+                                                    theme::paint_right_arrow_icon(
+                                                        ui.painter(),
+                                                        arrow_rect,
+                                                        theme::PRIMARY,
+                                                    );
+                                                    let link_resp = ui.add(
+                                                        egui::Label::new(
+                                                            egui::RichText::new(&range_label)
+                                                                .font(theme::bold_font_id(11.8))
+                                                                .color(theme::PRIMARY),
+                                                        )
+                                                        .selectable(false)
+                                                        .sense(Sense::click()),
+                                                    );
+                                                    if link_resp.hovered() || arrow_resp.hovered() {
+                                                        ui.ctx().set_cursor_icon(
+                                                            egui::CursorIcon::PointingHand,
+                                                        );
+                                                    }
+                                                    if link_resp.clicked() || arrow_resp.clicked() {
+                                                        action = Some(
+                                                            UpdateModalAction::OpenReleasePage(
+                                                                compare_url,
+                                                            ),
+                                                        );
+                                                    }
+                                                },
+                                            );
+                                        });
+                                    }
                                 });
 
                             if state.release.apk_download_url.is_none() {
@@ -1143,6 +1209,113 @@ fn consume_bare_url(slice: &str) -> (String, usize) {
     (trimmed.to_string(), trimmed.len())
 }
 
+fn format_compare_range(url: &str) -> Option<String> {
+    let idx = url.find("/compare/")?;
+    let after = &url[idx + "/compare/".len()..];
+    let range = after.split(['#', '?']).next().unwrap_or(after).trim();
+    if range.is_empty() {
+        return None;
+    }
+    Some(range.replace("...", " -> "))
+}
+
+fn is_full_changelog_label(spans: &[MdInline]) -> bool {
+    if spans.is_empty() {
+        return false;
+    }
+    let mut text = String::new();
+    for s in spans {
+        match s {
+            MdInline::Text { text: t, .. } => text.push_str(t),
+            MdInline::Link { .. } => return false,
+        }
+    }
+    let normalized = text
+        .trim()
+        .trim_end_matches(':')
+        .trim()
+        .to_ascii_lowercase();
+    normalized == "full changelog"
+}
+
+fn extract_compare_link_from_line(spans: &[MdInline]) -> Option<(String, String)> {
+    let mut has_label_or_empty = true;
+    let mut found_link: Option<(String, String)> = None;
+    for s in spans {
+        match s {
+            MdInline::Text { text, .. } => {
+                let t = text
+                    .trim()
+                    .trim_end_matches(':')
+                    .trim()
+                    .to_ascii_lowercase();
+                if !t.is_empty() && t != "full changelog" {
+                    has_label_or_empty = false;
+                }
+            }
+            MdInline::Link { url, .. } => {
+                if let Some(range_label) = format_compare_range(url) {
+                    found_link = Some((range_label, url.clone()));
+                } else {
+                    has_label_or_empty = false;
+                }
+            }
+        }
+    }
+    if has_label_or_empty { found_link } else { None }
+}
+
+/// Detect and strip a trailing GitHub `Full Changelog` compare block (single-line or two-line)
+/// so it can be rendered as a clean minimal footer row without raw wrapped URLs.
+pub fn extract_changelog_footer(mut blocks: Vec<MdBlock>) -> (Vec<MdBlock>, Option<(String, String)>) {
+    // Case 1: last block is a Paragraph whose last 1 or 2 lines form the Full Changelog entry.
+    if let Some(MdBlock::Paragraph(lines)) = blocks.last_mut() {
+        if let Some(last_line) = lines.last()
+            && let Some((range_label, url)) = extract_compare_link_from_line(last_line)
+        {
+            // Check if last_line already had "Full Changelog" or if the preceding line did.
+            let same_line_has_label = last_line.iter().any(|s| {
+                matches!(s, MdInline::Text { text, .. } if text.to_ascii_lowercase().contains("full changelog"))
+            });
+            let prev_line_has_label = lines.len() >= 2
+                && is_full_changelog_label(&lines[lines.len() - 2]);
+
+            if same_line_has_label || prev_line_has_label {
+                lines.pop();
+                if prev_line_has_label {
+                    lines.pop();
+                }
+                if lines.is_empty() {
+                    blocks.pop();
+                }
+                return (blocks, Some((range_label, url)));
+            }
+        }
+    }
+
+    // Case 2: two consecutive Paragraph blocks ("**Full Changelog**:" followed by compare URL).
+    if blocks.len() >= 2 {
+        let len = blocks.len();
+        let prev_is_label = matches!(
+            &blocks[len - 2],
+            MdBlock::Paragraph(lines) if lines.len() == 1 && is_full_changelog_label(&lines[0])
+        );
+        let last_link = match &blocks[len - 1] {
+            MdBlock::Paragraph(lines) if lines.len() == 1 => {
+                extract_compare_link_from_line(&lines[0])
+            }
+            _ => None,
+        };
+        if prev_is_label && let Some(footer) = last_link {
+            blocks.pop();
+            blocks.pop();
+            return (blocks, Some(footer));
+        }
+    }
+
+    (blocks, None)
+}
+
 fn make_text_format(span: &MdInline, base_size: f32, base_color: Color32) -> egui::text::TextFormat {
     match span {
         MdInline::Text {
@@ -1154,27 +1327,35 @@ fn make_text_format(span: &MdInline, base_size: f32, base_color: Color32) -> egu
         } => {
             if *code {
                 egui::text::TextFormat {
-                    font_id: FontId::monospace((base_size - 1.0).max(10.5)),
-                    color: theme::TEXT_PRIMARY,
-                    background: theme::BG_CARD_HOVER,
+                    font_id: FontId::monospace(11.0),
+                    color: NOTES_CODE_FG,
+                    background: NOTES_CODE_BG,
                     ..Default::default()
                 }
             } else {
                 let color = if *strike {
                     theme::TEXT_MUTED
                 } else if *bold {
-                    theme::TEXT_PRIMARY
+                    if base_color == theme::PRIMARY {
+                        theme::PRIMARY
+                    } else {
+                        theme::TEXT_PRIMARY
+                    }
                 } else {
                     base_color
                 };
-                let size = if *bold { base_size + 0.3 } else { base_size };
+                let font_id = if *bold {
+                    theme::bold_font_id(base_size)
+                } else {
+                    FontId::proportional(base_size)
+                };
                 let strikethrough = if *strike {
                     Stroke::new(1.0, theme::TEXT_MUTED)
                 } else {
                     Stroke::NONE
                 };
                 egui::text::TextFormat {
-                    font_id: FontId::proportional(size),
+                    font_id,
                     color,
                     italics: *italic,
                     strikethrough,
@@ -1223,7 +1404,15 @@ fn render_inline_spans(
                 job.append(text, 0.0, fmt);
             }
         }
-        ui.add(egui::Label::new(job).selectable(false));
+        if force_bold && !theme::has_custom_bold_font() {
+            let galley = ui.fonts_mut(|f| f.layout_job(job));
+            let (rect, _) = ui.allocate_exact_size(galley.size(), Sense::hover());
+            ui.painter().galley(rect.min, galley.clone(), base_color);
+            ui.painter()
+                .galley(rect.min + Vec2::new(0.45, 0.0), galley, base_color);
+        } else {
+            ui.add(egui::Label::new(job).selectable(false));
+        }
         return;
     }
 
@@ -1308,12 +1497,12 @@ fn render_markdown_blocks(ui: &mut egui::Ui, blocks: &[MdBlock]) -> Option<Updat
         match block {
             MdBlock::Heading { level, spans } => {
                 if idx > 0 {
-                    ui.add_space(if *level <= 2 { 6.0 } else { 4.0 });
+                    ui.add_space(6.0);
                 }
                 let size = match *level {
-                    1 => 15.0,
-                    2 => 14.0,
-                    _ => 13.0,
+                    1 => 14.0,
+                    2 => 13.5,
+                    _ => 12.5,
                 };
                 let color = if *level <= 2 {
                     theme::TEXT_PRIMARY
@@ -1331,13 +1520,15 @@ fn render_markdown_blocks(ui: &mut egui::Ui, blocks: &[MdBlock]) -> Option<Updat
                             Pos2::new(rule_rect.min.x, y),
                             Pos2::new(rule_rect.max.x, y),
                         ],
-                        Stroke::new(1.0, theme::BORDER_SUBTLE),
+                        Stroke::new(1.0, NOTES_HEADING_RULE),
                     );
+                } else {
+                    ui.add_space(3.0);
                 }
             }
             MdBlock::UnorderedListItem { depth, spans } => {
-                let indent = (*depth.min(&3) as f32) * 14.0;
-                let gutter = 14.0;
+                let indent = (*depth.min(&3) as f32) * 12.0;
+                let gutter = 12.0;
                 let row_resp = ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
                     ui.add_space(indent + gutter);
@@ -1346,26 +1537,27 @@ fn render_markdown_blocks(ui: &mut egui::Ui, blocks: &[MdBlock]) -> Option<Updat
                         render_inline_spans(
                             ui,
                             spans,
-                            12.5,
-                            theme::TEXT_NAV_INACTIVE,
+                            12.2,
+                            NOTES_BODY_COLOR,
                             false,
                             &mut action,
                         );
                     });
                 });
                 let dot_center = Pos2::new(
-                    row_resp.response.rect.min.x + indent + 5.0,
-                    row_resp.response.rect.min.y + 8.0,
+                    row_resp.response.rect.min.x + indent + 4.5,
+                    row_resp.response.rect.min.y + 7.5,
                 );
                 if *depth == 0 {
-                    ui.painter().circle_filled(dot_center, 2.3, theme::PRIMARY);
+                    ui.painter().circle_filled(dot_center, 2.0, theme::PRIMARY);
                 } else {
                     ui.painter().circle_stroke(
                         dot_center,
-                        2.2,
+                        2.0,
                         Stroke::new(1.0, theme::TEXT_MUTED),
                     );
                 }
+                ui.add_space(2.0);
             }
             MdBlock::TaskListItem {
                 depth,
@@ -1568,8 +1760,8 @@ fn render_markdown_blocks(ui: &mut egui::Ui, blocks: &[MdBlock]) -> Option<Updat
                     render_inline_spans(
                         ui,
                         line_spans,
-                        12.5,
-                        theme::TEXT_NAV_INACTIVE,
+                        12.2,
+                        NOTES_BODY_COLOR,
                         false,
                         &mut action,
                     );
@@ -1731,6 +1923,7 @@ Line B";
         };
         let state = UpdateModalState::new(release, None);
         let ctx = egui::Context::default();
+        theme::apply_noir_gold_theme(&ctx);
         let raw_input = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(412.0, 915.0))),
             ..Default::default()
@@ -1739,6 +1932,90 @@ Line B";
             let _ = render_update_modal(ui.ctx(), &state);
         });
         out.textures_delta.clear();
+    }
+
+    #[test]
+    fn parses_v063_release_notes_and_extracts_two_line_changelog_footer() {
+        let body = "\
+### Installation Notes
+- **Architecture / OS:** `arm64-v8a` APK for **Android 8.0+ (API 26+)**.
+- **Upgrading from a debug build:** Debug and release APKs use different signing keys. Please export your library backup (`Settings -> Export Backup`) and uninstall the debug app before installing this signed release APK.
+- Verify integrity using the attached `.sha256` checksum file.
+
+**Full Changelog**:
+https://github.com/saha-cmd/CineVault_Android/compare/v0.6.2...v0.6.3";
+
+        let parsed = parse_release_notes_markdown(body);
+        let (blocks, footer) = extract_changelog_footer(parsed);
+        assert_eq!(blocks.len(), 4);
+
+        match &blocks[0] {
+            MdBlock::Heading { level, spans } => {
+                assert_eq!(*level, 3);
+                assert!(matches!(
+                    spans.as_slice(),
+                    [MdInline::Text { text, .. }] if text == "Installation Notes"
+                ));
+            }
+            other => panic!("expected Heading, got {other:?}"),
+        }
+
+        for b in &blocks[1..4] {
+            match b {
+                MdBlock::UnorderedListItem { depth, spans } => {
+                    assert_eq!(*depth, 0);
+                    for s in spans {
+                        if let MdInline::Text { text, .. } = s {
+                            assert!(!text.contains('*'), "stray * in {text:?}");
+                            assert!(!text.contains('`'), "stray ` in {text:?}");
+                        }
+                    }
+                }
+                other => panic!("expected UnorderedListItem, got {other:?}"),
+            }
+        }
+
+        if let MdBlock::UnorderedListItem { spans, .. } = &blocks[1] {
+            assert!(spans.iter().any(|s| matches!(
+                s,
+                MdInline::Text { text, bold: true, .. } if text == "Architecture / OS:"
+            )));
+            assert!(spans.iter().any(|s| matches!(
+                s,
+                MdInline::Text { text, code: true, .. } if text == "arm64-v8a"
+            )));
+            assert!(spans.iter().any(|s| matches!(
+                s,
+                MdInline::Text { text, bold: true, .. } if text == "Android 8.0+ (API 26+)"
+            )));
+        }
+
+        if let MdBlock::UnorderedListItem { spans, .. } = &blocks[2] {
+            assert!(spans.iter().any(|s| matches!(
+                s,
+                MdInline::Text { text, bold: true, .. } if text == "Upgrading from a debug build:"
+            )));
+            assert!(spans.iter().any(|s| matches!(
+                s,
+                MdInline::Text { text, code: true, .. } if text == "Settings -> Export Backup"
+            )));
+        }
+
+        if let MdBlock::UnorderedListItem { spans, .. } = &blocks[3] {
+            assert!(spans.iter().any(|s| matches!(
+                s,
+                MdInline::Text { text, code: true, .. } if text == ".sha256"
+            )));
+        }
+
+        assert_eq!(
+            footer,
+            Some((
+                "v0.6.2 -> v0.6.3".to_string(),
+                "https://github.com/saha-cmd/CineVault_Android/compare/v0.6.2...v0.6.3"
+                    .to_string()
+            ))
+        );
     }
 
     #[test]
